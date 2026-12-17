@@ -409,6 +409,14 @@ pub struct Active {
     pub timing: Vec<String>,
 }
 
+/// CPAL reports a refused priority through the stream error callback, but the stream
+/// keeps running. Every other error still stops the route.
+fn stream_error(health: &Health, error: &cpal::Error) {
+    if error.kind() == cpal::ErrorKind::RealtimeDenied {
+        health.priority_denied.store(true, Ordering::Relaxed);
+    } else { health.fail(Fault::Device); }
+}
+
 struct InputFeeds {
     shared_aux: Arc<AtomicU64>,
     pitch: PitchTap,
@@ -434,7 +442,7 @@ where T: SizedSample + Send + 'static, f32: cpal::FromSample<T> {
             feeds.pitch.push(&mono[..frames]);
             capture.push(&mono[..frames], (aux_tag != 0).then_some((aux_tag, &auxiliary[..frames])));
         }
-    }, move |_| error_health.fail(Fault::Device), None)?)
+    }, move |error| stream_error(&error_health, &error), None)?)
 }
 
 // An independent AUX device produces only its selected raw source; voice DSP runs elsewhere.
@@ -450,7 +458,7 @@ where T: SizedSample + Send + 'static, f32: cpal::FromSample<T> {
             let [left, right] = map.read(frame).map(f32::from_sample);
             writer.push([left, right, 0.0, 0.0, 0.0, 0.0]);
         }
-    }, move |_| error_health.fail(Fault::Device), None)?)
+    }, move |error| stream_error(&error_health, &error), None)?)
 }
 
 struct OutputPlayback {
@@ -487,7 +495,7 @@ where T: SizedSample + cpal::FromSample<f32> + Send + 'static {
     let channels = usize::from(config.channels);
     let error_health = playback.health.clone();
     Ok(device.build_output_stream::<T, _, _>(config, move |data, _| playback.render(data, channels),
-        move |_| error_health.fail(Fault::Device), None)?)
+        move |error| stream_error(&error_health, &error), None)?)
 }
 
 impl Active {
@@ -772,6 +780,8 @@ impl Active {
         if let Some(pitch) = levels.pitch {
             text.push_str(&format!(" pitch={}@{:.2}Hz({:+.1}c) target={}({:+.1}c) clarity={:.2}", pitch.note_name(), pitch.frequency_hz, pitch.cents, pitch.target_note_name(), pitch.target_cents, pitch.clarity));
         } else { text.push_str(" pitch=unvoiced"); }
+        text.push_str(&format!(" vst3_voice_interruptions={} audio_priority={}", self.plugin_worker.voice_interruptions(),
+            if self.health.priority_denied.load(Ordering::Relaxed) { "denied" } else { "raised" }));
         if let Some(aux) = levels.aux_input {
             text.push_str(&format!(" aux_peak={aux:.3}"));
             if let Some(aux) = &self.aux_input {
@@ -804,6 +814,15 @@ impl Active {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_priority_keeps_the_stream_but_device_errors_stop_it() {
+        let health = Health::default();
+        stream_error(&health, &cpal::Error::new(cpal::ErrorKind::RealtimeDenied));
+        assert!(health.priority_denied.load(Ordering::Relaxed) && !health.failed());
+        stream_error(&health, &cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(health.failed());
+    }
 
     #[test]
     fn prepared_output_waits_for_commit_and_snaps_the_latest_mute() {

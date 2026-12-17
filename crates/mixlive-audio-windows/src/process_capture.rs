@@ -16,6 +16,14 @@ use wasapi::{AudioClient, Direction, SampleType, StreamMode, WasapiError, WaveFo
 pub(crate) const RATE: u32 = 48_000;
 const FRAME_BYTES: usize = 8; // explicitly negotiated float32 stereo, little-endian on Windows
 
+/// Register the current thread with the Windows multimedia scheduler. Windows ends the
+/// registration with the thread, so the returned handle needs no explicit revert.
+pub(crate) fn promote_audio_thread(health: &Health, rate: u32) {
+    if audio_thread_priority::promote_current_thread_to_real_time(0, rate).is_err() {
+        health.priority_denied.store(true, Ordering::Relaxed);
+    }
+}
+
 struct ProcessRow {
     target: ProcessTarget,
     parent: Option<u32>,
@@ -174,6 +182,7 @@ fn capture(binding: (&str, ProcessTarget, InputMap), mut writer: OutputWriter,
             // A successfully started but unpublished source cannot overflow its
             // bridge or invalidate the existing route while the edit is prepared.
             if attach.recv().is_err() || stop.load(Ordering::Relaxed) || health.failed() { return Ok(()); }
+            promote_audio_thread(health, RATE);
             let mut received_packet = false;
             while !stop.load(Ordering::Relaxed) && !health.failed() {
                 let pending = capture.get_next_packet_size().map_err(|error| error.to_string())?
@@ -220,6 +229,18 @@ fn decode_frame(bytes: &[u8], map: InputMap) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_threads_get_raised_windows_scheduling_and_denial_is_not_a_fault() {
+        let health = Arc::new(Health::default());
+        let thread_health = health.clone();
+        thread::spawn(move || promote_audio_thread(&thread_health, RATE)).join().unwrap();
+        assert!(!health.priority_denied.load(Ordering::Relaxed));
+        health.priority_denied.store(true, Ordering::Relaxed);
+        let route = Health::default();
+        health.propagate_to(&route);
+        assert!(route.priority_denied.load(Ordering::Relaxed) && !route.failed());
+    }
 
     #[test]
     fn unpublished_capture_failure_does_not_fail_the_running_route() {

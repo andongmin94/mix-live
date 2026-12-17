@@ -1,6 +1,6 @@
 //! Bounded SPSC clock transport. Output mixes share a bridge; AUX/apps use their input boundaries.
 //! Rubato owns the anti-alias filter; we only steer its ratio from queue occupancy.
-use std::sync::{Arc, atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering}};
 use crate::config::MAX_MIXES;
 use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::{Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters};
@@ -51,6 +51,9 @@ pub enum Fault { Device = 1, Input = 2, Overflow = 3, Resampler = 4, Routing = 5
 #[derive(Default)]
 pub struct Health {
     fault: AtomicU8,
+    /// Windows refused raised scheduling for an audio thread. Audio continues, with less
+    /// protection from CPU load; this is a diagnostic, not a fault.
+    pub priority_denied: AtomicBool,
     pub captured_frames: AtomicU64,
     pub input_peak: AtomicU32,
     pub aux_peak: AtomicU32,
@@ -63,6 +66,7 @@ impl Health {
     pub fn failed(&self) -> bool { self.fault.load(Ordering::Relaxed) != 0 }
     /// Only a currently attached source or output forwards its first fault to route health.
     pub(crate) fn propagate_to(&self, target: &Health) {
+        if self.priority_denied.load(Ordering::Relaxed) { target.priority_denied.store(true, Ordering::Relaxed); }
         let fault = self.fault.load(Ordering::Relaxed);
         if fault != 0 { let _ = target.fault.compare_exchange(0, fault, Ordering::Relaxed, Ordering::Relaxed); }
     }

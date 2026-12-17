@@ -807,6 +807,74 @@ fn native_chain_processes_voice_once_and_keeps_aux_and_instances_independent() {
 
 #[test]
 #[ignore = "requires existing MIXLIVE_GAIN_VST3 fixture; no devices/windows"]
+fn native_control_calls_silence_only_the_voice_and_never_overflow_the_route() {
+    let mut plugin = load_effect(&fixture("MIXLIVE_GAIN_VST3"), 48000).unwrap();
+    plugin.set_parameter(0, 0.5).unwrap();
+    let health = Arc::new(Health::default());
+    let controls = Arc::new(LiveControls::new(0.0, [Some(0.0), None, None], true, 0, VocalConfig::default()).unwrap());
+    controls.apply("route aux output on".parse().unwrap()).unwrap();
+    let (writer, mut reader) = channel(48000, 48000, 100, 1, health.clone()).unwrap();
+    let capture = Capture::new(VocalChain::new(48000, VocalConfig::default()).unwrap(), 48000,
+        vec![test_output(writer, vec![0], &health)], health.clone(), controls).unwrap();
+    // The product's default 30 ms queue, fed in 10 ms device-sized packets on a wall clock.
+    let (mut input, mut worker) = spawn(capture, vec![(plugin, Arc::new(AtomicBool::new(false)))], 48000, 30,
+        health.clone(), test_feeds(true, vec![], &[0])).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeding = stop.clone();
+    let feeder = thread::spawn(move || {
+        let start = Instant::now();
+        let mut outputs = Vec::new();
+        let mut packets = 0_u32;
+        while !feeding.load(Ordering::Relaxed) {
+            input.push(&[0.4; 480], Some((TEST_AUX_TAG, &[[0.1; 2]; 480])));
+            for _ in 0..480 { outputs.push(reader.next_frame([1.0; 3])[0]); }
+            packets += 1;
+            thread::sleep((start + Duration::from_millis(10) * packets).saturating_duration_since(Instant::now()));
+        }
+        outputs
+    });
+    let settle = || thread::sleep(Duration::from_millis(250));
+    settle();
+    let shared = worker.slots[0].plugin.clone();
+    // Announced: the worker confirms its fade, so a long native call is not a lock stall.
+    let hold = HoldRequest::begin(worker.slots[0].hold.clone(), worker.voice_running());
+    assert!(worker.slots[0].hold.silent.load(Ordering::Acquire));
+    let guard = shared.lock().unwrap();
+    settle();
+    drop(guard);
+    drop(hold);
+    settle();
+    assert_eq!(worker.voice_interruptions(), 0);
+    // Unannounced: the bounded wait expires once; the same native instance then resumes.
+    let before = health.captured_frames.load(Ordering::Acquire);
+    let guard = shared.lock().unwrap();
+    settle();
+    assert!(health.captured_frames.load(Ordering::Acquire) > before + 7200);
+    drop(guard);
+    settle();
+    assert_eq!(worker.voice_interruptions(), 1);
+    assert!(!health.failed(), "{:?}", health.error());
+    worker.poll().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let outputs = feeder.join().unwrap();
+    // Gain 0.5 voice plus AUX, or AUX alone; the raw 0.4 microphone never appears.
+    let near = |sample: f32, value: f32| (sample - value).abs() < 0.002;
+    let runs = outputs.iter().fold(Vec::<(bool, usize)>::new(), |mut runs, &sample| {
+        if near(sample, 0.3) || near(sample, 0.1) {
+            let voice = near(sample, 0.3);
+            match runs.last_mut() { Some((last, count)) if *last == voice => *count += 1, _ => runs.push((voice, 1)) }
+        }
+        runs
+    });
+    let long: Vec<_> = runs.into_iter().filter(|(_, count)| *count > 4800).map(|(voice, _)| voice).collect();
+    assert_eq!(long, [true, false, true, false, true], "settled samples {:?}", outputs.iter().step_by(2400).collect::<Vec<_>>());
+    // Raw microphone plus AUX would be 0.5. Leave room for resampler ringing at an abrupt stall.
+    let (at, peak) = outputs.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    assert!(peak < 0.4, "peak {peak} at {at}");
+}
+
+#[test]
+#[ignore = "requires existing MIXLIVE_GAIN_VST3 fixture; no devices/windows"]
 fn built_in_room_reaches_the_live_native_effect_as_stereo() {
     use mixlive_effects::ReverbConfig;
     let config = VocalConfig { reverb: ReverbConfig { mix: 0.5, decay_secs: 1.2, predelay_ms: 0.0 }, ..VocalConfig::default() };
@@ -854,7 +922,7 @@ fn native_serial_stages_preserve_distinct_stereo_and_partial_blocks() {
         plugin.start_processing().unwrap();
         let latency = plugin.latency_samples();
         assert_eq!(latency, 0);
-        processors.push(Processor::new(Arc::new(Mutex::new(plugin)), buffers, Arc::new(AtomicBool::new(false)), 44100, latency));
+        processors.push(Processor::new(Arc::new(Mutex::new(plugin)), Arc::default(), buffers, Arc::new(AtomicBool::new(false)), 44100, latency));
     }
     for frames in [1, 137, 256, 219] {
         let mut left = vec![0.8; frames];

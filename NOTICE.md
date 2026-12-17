@@ -27,6 +27,12 @@ ASIO feature는 꺼져 있다. 공식 설치 파일·드라이버 릴리스는 �
   `licenses/gpui-APACHE-2.0.txt`에 보존한다. 바이너리 artifact에도 두 고지를 포함한다.
 
 - CPAL 0.18.2 (Apache-2.0): https://github.com/RustAudio/cpal/tree/v0.18.2
+  `realtime` feature를 켜 장치 callback 스레드의 우선순위를 올린다.
+- audio_thread_priority 0.35.1 (MPL-2.0), Mozilla: https://github.com/padenot/audio_thread_priority
+  CPAL `realtime`의 의존성이며 처리 worker와 앱 캡처 스레드에서도 직접 사용한다. 원본을 수정하지 않았다.
+  MPL-2.0은 파일 단위 copyleft이므로 배포 시 이 라이브러리의 소스 위치와 라이선스를 함께 고지한다.
+  소스: https://crates.io/crates/audio_thread_priority/0.35.1
+  전문은 `licenses/audio-thread-priority-MPL-2.0.txt`, registry checksum: `7b1b4a0adbf971420cca66a75361a1190f34a6762d66361e5cde03dda35d1ed3`.
 - wasapi 0.27.0 (MIT): https://github.com/HEnquist/wasapi-rs/tree/v0.27.0
   기존 CPAL endpoint 경로와 분리한 Windows process-loopback에만 사용한다.
   원본 라이선스는 licenses/wasapi-MIT.txt에 보존한다. Registry checksum: `58b35dbcb6fae6fbaba9f6f52a22686bb405978ee112ed6eb33d98bd63c97583`.

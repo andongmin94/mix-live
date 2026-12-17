@@ -1,10 +1,10 @@
 //! One worker for the ordered vocal chain; no native plugin calls in device callbacks.
 use super::{ChainEdit, ChainFile, EffectSpec, LiveParameter, ResolvedPlugins};
-use crate::{bridge::{Fault, Health, OutputReader}, capture::{Capture, CaptureOutput, PreparedOutputChange, PreparedSourceChange, PreparedPitchChange, PreparedVoiceDelay, VoiceDelayLayout, CAPTURE_BLOCK}, config::{AuxSource, OutputBinding, PitchConfig, PitchScale, MAX_APPS, validate_output_bindings}, control::{AppControls, GainRamp, LiveControls, RouteMix}};
+use crate::{bridge::{Fault, Health, OutputReader}, process_capture::promote_audio_thread, capture::{Capture, CaptureOutput, PreparedOutputChange, PreparedSourceChange, PreparedPitchChange, PreparedVoiceDelay, VoiceDelayLayout, CAPTURE_BLOCK}, config::{AuxSource, OutputBinding, PitchConfig, PitchScale, MAX_APPS, validate_output_bindings}, control::{AppControls, GainRamp, LiveControls, RouteMix}};
 use mixlive_effects::{PreparedVocalChange, VocalConfig, VocalSettings};
 use mixlive_vst3::editor::flush_editor_changes;
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::{path::Path, sync::{Arc, Mutex, TryLockError, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}, time::Duration};
+use std::{path::Path, sync::{Arc, Mutex, MutexGuard, TryLockError, atomic::{AtomicBool, AtomicU64, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use vst3_host::{Parameter, Plugin, PluginWindow, Vst3Host, audio::BusAudioBuffers, plugin::ProcessMode};
 
 // Device samples travel together; app clock readers belong to the processing worker,
@@ -83,10 +83,61 @@ pub(crate) struct SourceFeeds {
     pub output_bindings: Vec<OutputBinding>,
 }
 
+/// Longest wait for one plugin lock before the voice goes silent. It must stay well
+/// below the input queue capacity, whose overflow stops the entire route.
+const LOCK_WAIT: Duration = Duration::from_millis(2);
+const LOCK_RETRY: Duration = Duration::from_micros(500);
+/// Longest continuous control-side hold while reading many parameters.
+const CONTROL_SLICE: Duration = Duration::from_micros(500);
+
+/// Native editor calls keep the plugin mutex for as long as the plugin needs. Ask the
+/// worker to fade this effect's output out first; AUX and apps continue meanwhile.
+#[derive(Default)]
+struct VoiceHold {
+    requested: AtomicBool,
+    silent: AtomicBool,
+    // Unannounced waits that exceeded LOCK_WAIT and silenced the voice.
+    interruptions: AtomicU64,
+}
+
+struct HoldRequest(Arc<VoiceHold>);
+impl HoldRequest {
+    fn begin(hold: Arc<VoiceHold>, running: bool) -> Self {
+        if running {
+            hold.silent.store(false, Ordering::Relaxed);
+            hold.requested.store(true, Ordering::Release);
+            // A stalled input has nothing to fade. The worker's bounded lock wait still
+            // protects the route if this deadline passes first.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while !hold.silent.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Self(hold)
+    }
+}
+impl Drop for HoldRequest {
+    fn drop(&mut self) { self.0.requested.store(false, Ordering::Release); }
+}
+
+/// Let the waiting worker in between control-side reads instead of holding one long lock.
+fn yield_plugin<'a>(plugin: &'a Mutex<Plugin>, guard: MutexGuard<'a, Plugin>, since: &mut Instant)
+    -> Result<MutexGuard<'a, Plugin>, String> {
+    if since.elapsed() < CONTROL_SLICE { return Ok(guard); }
+    drop(guard);
+    thread::sleep(Duration::from_millis(1));
+    let guard = plugin.lock().map_err(|_| "VST3 processing state was poisoned")?;
+    *since = Instant::now();
+    Ok(guard)
+}
+
 struct Slot {
     plugin: Arc<Mutex<Plugin>>,
     editor: Option<PluginWindow>,
     bypassed: Arc<AtomicBool>,
+    hold: Arc<VoiceHold>,
+    // Enumerated before processing starts: this one native listing cannot be divided.
+    metadata: Option<Vec<Parameter>>,
     // Initialized only on explicit panel access. Feedback replaces values, never records history.
     parameters: Option<Vec<CachedParameter>>,
     // Native metadata copied on the loading thread; never query it from UI render.
@@ -129,15 +180,22 @@ impl Slot {
         let spec = EffectSpec { plugin: plugin.info().path.clone(), class_id: Some(plugin.info().uid.clone()),
             state: None, bypassed: bypassed.load(Ordering::Relaxed) };
         let name = plugin.info().name.clone();
-        Self { plugin: Arc::new(Mutex::new(plugin)), editor: None, bypassed, parameters: None, spec, name, latency }
+        Self { plugin: Arc::new(Mutex::new(plugin)), editor: None, bypassed, hold: Arc::default(), metadata: None,
+            parameters: None, spec, name, latency }
     }
 
     // Loading/control thread only, outside GPUI borrows. Native calls still share the
     // existing worker mutex; this is not a lock-free or hard-real-time host interface.
     fn parameter_snapshot(&mut self, edit: Option<(u32, f64)>) -> Result<Vec<LiveParameter>, String> {
-        let mut plugin = self.plugin.lock().map_err(|_| "VST3 processing state was poisoned")?;
+        let shared = self.plugin.clone();
+        let mut plugin = shared.lock().map_err(|_| "VST3 processing state was poisoned")?;
+        let mut since = Instant::now();
         if self.parameters.is_none() {
-            self.parameters = Some(plugin.get_parameters().map_err(|e| e.to_string())?.into_iter()
+            let metadata = match self.metadata.take() {
+                Some(metadata) => metadata,
+                None => plugin.get_parameters().map_err(|e| e.to_string())?,
+            };
+            self.parameters = Some(metadata.into_iter()
                 .map(|info| CachedParameter { info, feedback: false }).collect());
         }
         // Processor/editor feedback was already consumed by DSP. Never replay it as an edit.
@@ -148,6 +206,7 @@ impl Slot {
         // stale controller getter. No continuous meter sampling or event history is inferred.
         for parameter in parameters.iter_mut().filter(|parameter| !parameter.feedback) {
             parameter.info.value = plugin.get_parameter(parameter.info.id).map_err(|e| e.to_string())?;
+            plugin = yield_plugin(&shared, plugin, &mut since)?;
         }
         if let Some((id, value)) = edit {
             let parameter = parameters.iter_mut().find(|parameter| parameter.info.id == id && parameter.info.flags & PARAMETER_HIDDEN == 0)
@@ -159,8 +218,12 @@ impl Slot {
             parameter.info.value = plugin.get_parameter(id).map_err(|e| e.to_string())?;
             parameter.feedback = false;
         }
-        parameters.iter().filter(|parameter| parameter.info.flags & PARAMETER_HIDDEN == 0)
-            .map(|parameter| parameter_snapshot(&plugin, &parameter.info)).collect()
+        let mut visible = Vec::with_capacity(parameters.len());
+        for parameter in parameters.iter().filter(|parameter| parameter.info.flags & PARAMETER_HIDDEN == 0) {
+            visible.push(parameter_snapshot(&plugin, &parameter.info)?);
+            plugin = yield_plugin(&shared, plugin, &mut since)?;
+        }
+        Ok(visible)
     }
 }
 
@@ -209,12 +272,65 @@ struct Processor {
     buffers: BusAudioBuffers,
     bypassed: Arc<AtomicBool>,
     dry: DryBlend,
+    hold: Arc<VoiceHold>,
+    wet: GainRamp,
+    stalled: bool,
 }
 impl Processor {
-    fn new(plugin: Arc<Mutex<Plugin>>, buffers: BusAudioBuffers, bypassed: Arc<AtomicBool>,
+    fn new(plugin: Arc<Mutex<Plugin>>, hold: Arc<VoiceHold>, buffers: BusAudioBuffers, bypassed: Arc<AtomicBool>,
         rate: u32, latency: u32) -> Self {
         let dry = DryBlend::new(rate, latency as usize, bypassed.load(Ordering::Relaxed));
-        Self { plugin, buffers, bypassed, dry }
+        Self { plugin, buffers, bypassed, dry, hold, wet: GainRamp::new(rate, 1.0), stalled: false }
+    }
+
+    /// Replace the block with this effect's wet output. While a control call owns the
+    /// plugin the wet output is silence, never the unprocessed microphone. Only the first
+    /// block of a stall waits, so a long native call cannot accumulate input backlog.
+    fn render_wet(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let frames = left.len();
+        let held = self.hold.requested.load(Ordering::Acquire);
+        if held && self.wet.settled_at(0.0) {
+            self.hold.silent.store(true, Ordering::Release);
+            left.fill(0.0); right.fill(0.0);
+            return true;
+        }
+        let wait = if self.stalled { Duration::ZERO } else { LOCK_WAIT };
+        let started = Instant::now();
+        let plugin = loop {
+            match self.plugin.try_lock() {
+                Ok(plugin) => break Some(plugin),
+                Err(TryLockError::Poisoned(_)) => return false,
+                Err(TryLockError::WouldBlock) if started.elapsed() >= wait => break None,
+                Err(TryLockError::WouldBlock) => thread::sleep(LOCK_RETRY),
+            }
+        };
+        let Some(mut plugin) = plugin else {
+            if !self.stalled && !held { self.hold.interruptions.fetch_add(1, Ordering::Relaxed); }
+            self.stalled = true;
+            self.wet.snap(0.0);
+            left.fill(0.0); right.fill(0.0);
+            return true;
+        };
+        self.stalled = false;
+        let buffers = &mut self.buffers;
+        buffers.block_size = frames;
+        buffers.clear();
+        buffers.inputs[0].channels[0][..frames].copy_from_slice(left);
+        buffers.inputs[0].channels[1][..frames].copy_from_slice(right);
+        if plugin.process_bus_audio(buffers).is_err() { return false; }
+        drop(plugin);
+        left.copy_from_slice(&buffers.outputs[0].channels[0][..frames]);
+        right.copy_from_slice(&buffers.outputs[0].channels[1][..frames]);
+        // An invalid intermediate stage must not be concealed by a fade or a later effect.
+        if !left.iter().chain(right.iter()).all(|s| s.is_finite()) { return false; }
+        self.wet.set(if held { 0.0 } else { 1.0 });
+        if !self.wet.settled_at(1.0) {
+            for (l, r) in left.iter_mut().zip(right) {
+                let gain = self.wet.next_gain();
+                *l *= gain; *r *= gain;
+            }
+        }
+        true
     }
 }
 
@@ -378,21 +494,10 @@ fn open_editor(plugin: Arc<Mutex<Plugin>>) -> Result<PluginWindow, String> {
 
 /// Stereo remains stereo between every stage. Scratch storage is allocated at preparation only.
 fn process_chain<'a>(processors: impl IntoIterator<Item = &'a mut Processor>, left: &mut [f32], right: &mut [f32]) -> bool {
-    let frames = left.len();
     for processor in processors {
         let bypassed = processor.bypassed.load(Ordering::Relaxed);
         processor.dry.prepare(left, right);
-        let buffers = &mut processor.buffers;
-        buffers.block_size = frames;
-        buffers.clear();
-        buffers.inputs[0].channels[0][..frames].copy_from_slice(left);
-        buffers.inputs[0].channels[1][..frames].copy_from_slice(right);
-        let Ok(mut plugin) = processor.plugin.lock() else { return false; };
-        if plugin.process_bus_audio(buffers).is_err() { return false; }
-        left.copy_from_slice(&buffers.outputs[0].channels[0][..frames]);
-        right.copy_from_slice(&buffers.outputs[0].channels[1][..frames]);
-        // An invalid intermediate stage must not be concealed by a later effect.
-        if !left.iter().chain(right.iter()).all(|s| s.is_finite()) { return false; }
+        if !processor.render_wet(left, right) { return false; }
         processor.dry.mix(left, right, bypassed);
         if !left.iter().chain(right.iter()).all(|s| s.is_finite()) { return false; }
     }
@@ -411,6 +516,8 @@ fn prepare_plugin(mut plugin: Plugin, bypassed: Arc<AtomicBool>, rate: u32, inde
     let _ = plugin.take_restart_flags();
     let _ = plugin.take_host_notifications();
     let _ = plugin.take_parameter_edits();
+    // A listing failure is reported by the parameter panel, not by the audio path.
+    let metadata = plugin.get_parameters().ok();
     plugin.start_processing().map_err(|e| format!("VST3 slot {}: {e}", index + 1))?;
     // Read the report only after the final rate, state and processing activation.
     let latency = plugin.latency_samples();
@@ -418,8 +525,9 @@ fn prepare_plugin(mut plugin: Plugin, bypassed: Arc<AtomicBool>, rate: u32, inde
         let _ = plugin.stop_processing();
         return Err("VST3 latency exceeds the supported 2-second live bypass/compensation bound".into());
     }
-    let slot = Slot::new(plugin, bypassed.clone(), latency);
-    let processor = Processor::new(slot.plugin.clone(), buffers, bypassed, rate, latency);
+    let mut slot = Slot::new(plugin, bypassed.clone(), latency);
+    slot.metadata = metadata;
+    let processor = Processor::new(slot.plugin.clone(), slot.hold.clone(), buffers, bypassed, rate, latency);
     Ok((slot, processor))
 }
 
@@ -477,6 +585,7 @@ fn spawn(mut capture: Capture, plugins: Vec<(Plugin, Arc<AtomicBool>)>, rate: u3
     let mut state = ProcessingState { capture, processors, apps: feeds.apps.into_iter().map(Some).collect(),
         aux: feeds.aux, input: reader, requests: changes, retired, unreturned: None };
     owner.thread = Some(thread::Builder::new().name("mixlive-vst3-audio".into()).spawn(move || {
+        promote_audio_thread(&worker_health, rate);
         let mut mic = [0.0; CAPTURE_BLOCK];
         let mut aux = [[0.0; 2]; CAPTURE_BLOCK];
         let mut app_buffers = [[[0.0; 2]; CAPTURE_BLOCK]; MAX_APPS];
@@ -847,15 +956,31 @@ impl PluginWorker {
         self.slots.get(index).and_then(|slot| slot.editor.as_ref()).is_some_and(PluginWindow::is_open)
     }
 
+    /// Unannounced plugin-lock stalls that silenced the voice, for the current slots.
+    pub fn voice_interruptions(&self) -> u64 {
+        self.slots.iter().map(|slot| slot.hold.interruptions.load(Ordering::Relaxed)).sum()
+    }
+
+    /// Audio is flowing through a live worker, so a long native call needs a fade first.
+    fn voice_running(&self) -> bool {
+        self.thread.is_some() && !self.health.failed() && self.health.captured_frames.load(Ordering::Relaxed) != 0
+    }
+
     /// Explicit request on the loading thread. Closing/reopening never reloads the effect.
+    /// The voice is silent for the duration of the native call; AUX and apps continue.
     pub fn set_editor_open(&mut self, index: usize, open: bool) -> Result<(), String> {
+        let running = self.voice_running();
         let slot = self.slots.get_mut(index).ok_or("VST3 slot is outside the active chain")?;
         if !open {
-            drop(slot.editor.take());
+            if slot.editor.is_some() {
+                let _hold = HoldRequest::begin(slot.hold.clone(), running);
+                drop(slot.editor.take());
+            }
             return Ok(());
         }
         if self.health.failed() { return Err("audio path has failed; stop before opening an editor".into()); }
         if slot.editor.as_ref().is_some_and(PluginWindow::is_open) { return Ok(()); }
+        let _hold = HoldRequest::begin(slot.hold.clone(), running);
         // A dismissed window still owns an attached view until it is dropped.
         drop(slot.editor.take());
         slot.editor = Some(open_editor(slot.plugin.clone()).map_err(|e| format!("VST3 slot {}: {e}", index + 1))?);
@@ -866,6 +991,7 @@ impl PluginWorker {
     /// Service native requests outside UI borrows. Return whether any window was dismissed.
     pub fn poll(&mut self) -> Result<bool, String> {
         let mut dismissed = false;
+        let running = self.voice_running();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if let Some(editor) = &mut slot.editor {
                 if let Err(error) = editor.service_platform_events() {
@@ -873,6 +999,7 @@ impl PluginWorker {
                     return Err(format!("VST3 slot {}: {error}", index + 1));
                 }
                 if editor.closed_by_user() {
+                    let _hold = HoldRequest::begin(slot.hold.clone(), running);
                     drop(slot.editor.take());
                     dismissed = true;
                 }

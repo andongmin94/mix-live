@@ -112,6 +112,12 @@
   선택한 값 하나를 명시적 적용으로 전달한다. 숨김은 제외하고 읽기 전용은 조작하지 않는다.
   조회한 값은 새로고침으로 갱신하며, native editor/processor 피드백을 DSP에 재전송하지 않는다.
   조회·포맷·변경은 foreground에서 수행하고 기존 최종 state flush/Scene 저장을 재사용한다.
+- 원본 창 열기·닫기 동안 worker는 목소리를 5 ms fade로 무음 처리하고 AUX·앱과 경로를 유지한다.
+  예고 없는 플러그인 잠금도 최대 2 ms만 기다린 뒤 목소리만 무음으로 하며 해제되면 fade-in한다.
+  진단의 `vst3_voice_interruptions`는 예고 없는 무음 횟수다. 무음 길이는 플러그인이 창을 여는 시간에 달렸다.
+  파라미터 목록은 처리 시작 전에 열거하고 값 조회는 약 0.5 ms 단위로 잠금을 양보한다.
+- 장치 callback·처리 worker·앱 캡처 스레드를 Windows MMCSS에 등록한다. 거절은 경로 오류가 아니며
+  진단의 `audio_priority`에 표시한다. 실제 CPU 부하에서의 효과는 미검증이다.
 - GPUI에서 실행 중 VST3 파일/폴더·설치 경로 후보 추가, 슬롯 삭제·위/아래 이동을 제공한다.
   빈 체인도 하나의 worker를 사용하며 첫 슬롯 추가·전체 삭제를 지원한다. 유지 슬롯은 같은
   native 인스턴스·파라미터·editor·dry 이력을 옮기고 새 플러그인만 제어 스레드에서 준비한다.
@@ -143,6 +149,10 @@
 
 ## 검증
 
+- 플러그인 잠금·스레드 우선순위 변경(로컬 Windows, CI 미실행): workspace 검사 176개와 native fixture
+  검사 16개 성공, Clippy 통과. 기본 30 ms queue에 10 ms packet을 실시간 간격으로 넣으며 플러그인을
+  250 ms 잠가도 경로와 AUX가 유지되고 목소리만 무음이 됐다가 같은 인스턴스로 복귀했다.
+  상용 VST3의 실제 창 열기와 CPU 부하 조건은 미검증이다.
 - [Audio #66](https://github.com/andongmin94/mix-live/actions/runs/45736112579) `d0e29ff` 전체 성공:
   Windows workspace 검사 174개와 실제 native VST3 fixture 검사 15개, 총 **189개 성공**.
   Clippy `--workspace --all-targets --locked -- -D warnings`, locked Windows release 빌드,

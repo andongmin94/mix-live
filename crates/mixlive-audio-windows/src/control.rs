@@ -691,6 +691,12 @@ impl GainRamp {
             self.step = (target - self.value) / self.frames as f32;
         }
     }
+    #[cfg(windows)]
+    pub fn snap(&mut self, value: f32) {
+        self.value = value; self.target = value; self.left = 0;
+    }
+    #[cfg(windows)]
+    pub fn settled_at(&self, value: f32) -> bool { self.left == 0 && self.value == value }
     pub fn next_gain(&mut self) -> f32 {
         if self.left != 0 {
             self.left -= 1;
