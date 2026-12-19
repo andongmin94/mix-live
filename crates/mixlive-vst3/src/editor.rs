@@ -86,7 +86,7 @@ mod native {
         // Use the host's current bus allocation contract, but submit ZERO samples.
         // The host removes audio bus pointers/counts for this parameter-only call.
         let mut buffers = plugin.create_bus_audio_buffers(1)?;
-        buffers.block_size = 0;
+        host::set_block_frames(&mut buffers, 0);
         plugin.process_bus_audio(&mut buffers)?;
         // This tool does not build an automation history. Drain the separate gesture log.
         let _ = plugin.take_parameter_edits();

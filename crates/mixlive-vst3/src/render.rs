@@ -129,8 +129,8 @@ pub fn render_in_child(options: &RenderArgs) -> Result<Value> {
         let mut peak = 0.0_f32;
         while position < total_frames {
             let frames = (total_frames - position).min(BLOCK_FRAMES as u64) as usize;
+            host::set_block_frames(&mut buffers, frames);
             buffers.clear();
-            buffers.block_size = frames;
             for index in 0..frames {
                 if position + (index as u64) < input_frames {
                     let sample = read_frame(&mut reader)?;

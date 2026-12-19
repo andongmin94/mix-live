@@ -108,6 +108,16 @@ pub fn prepare_effect_buses(plugin: &mut Plugin) -> Result<AudioBusLayout> {
     Ok(layout)
 }
 
+/// Set how many frames the next `process_bus_audio` call runs. The host takes the count from
+/// the channel lengths, not from `block_size`; a longer channel would feed the plugin extra
+/// silence. Never allocates while `frames` stays within the prepared capacity.
+pub fn set_block_frames(buffers: &mut BusAudioBuffers, frames: usize) {
+    buffers.block_size = frames;
+    for bus in buffers.inputs.iter_mut().chain(&mut buffers.outputs) {
+        for channel in &mut bus.channels { channel.resize(frames, 0.0); }
+    }
+}
+
 fn validate_layout(layout: &AudioBusLayout) -> Result<()> {
     for buses in [&layout.inputs, &layout.outputs] {
         let total = buses.iter().try_fold(0_usize, |sum, bus| sum.checked_add(bus.channel_count));
@@ -169,6 +179,23 @@ fn render(plugin: &mut Plugin, buffers: &mut BusAudioBuffers) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_blocks_shorten_every_channel_without_reallocating() {
+        let bus = |active| AudioBusConfig { channel_count: 2, active };
+        let layout = AudioBusLayout { inputs: vec![bus(true), bus(false)], outputs: vec![bus(true)] };
+        let mut buffers = BusAudioBuffers::new(&layout, 256, 48_000.0);
+        let channels = |buffers: &BusAudioBuffers| buffers.inputs.iter().chain(&buffers.outputs)
+            .flat_map(|bus| &bus.channels).map(|channel| (channel.as_ptr(), channel.len())).collect::<Vec<_>>();
+        let prepared = channels(&buffers);
+        for frames in [224, 1, 0, 256] {
+            set_block_frames(&mut buffers, frames);
+            assert_eq!(buffers.block_size, frames);
+            for ((pointer, length), (original, _)) in channels(&buffers).into_iter().zip(&prepared) {
+                assert_eq!((pointer, length), (*original, frames));
+            }
+        }
+    }
 
     #[test]
     fn sidechain_inputs_are_accepted_but_main_buses_and_extra_outputs_are_not_guessed() {

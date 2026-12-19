@@ -2,7 +2,7 @@
 use super::{ChainEdit, ChainFile, EffectSpec, LiveParameter, ResolvedPlugins};
 use crate::{bridge::{Fault, Health, OutputReader}, process_capture::promote_audio_thread, capture::{Capture, CaptureOutput, PreparedOutputChange, PreparedSourceChange, PreparedPitchChange, PreparedVoiceDelay, VoiceDelayLayout, CAPTURE_BLOCK}, config::{AuxSource, OutputBinding, PitchConfig, PitchScale, MAX_APPS, bound_mixes, validate_output_bindings}, control::{AppControls, GainRamp, LiveControls, RouteMix}};
 use mixlive_effects::{PreparedVocalChange, VocalConfig, VocalSettings};
-use mixlive_vst3::{editor::flush_editor_changes, host::prepare_effect_buses};
+use mixlive_vst3::{editor::flush_editor_changes, host::{prepare_effect_buses, set_block_frames}};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{path::Path, sync::{Arc, Mutex, MutexGuard, TryLockError, atomic::{AtomicBool, AtomicU64, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use vst3_host::{Parameter, Plugin, PluginWindow, Vst3Host, audio::BusAudioBuffers, plugin::ProcessMode};
@@ -365,7 +365,7 @@ impl Processor {
         };
         self.stalled = false;
         let buffers = &mut self.buffers;
-        buffers.block_size = frames;
+        set_block_frames(buffers, frames);
         buffers.clear();
         buffers.inputs[0].channels[0][..frames].copy_from_slice(left);
         buffers.inputs[0].channels[1][..frames].copy_from_slice(right);
