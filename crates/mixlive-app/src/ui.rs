@@ -15,7 +15,7 @@ use gpui_deck::{
     Button, Root, ScrollArea, SelectItem, SelectState, Slider, SliderEvent, SliderState, SliderThumb, StyledExt as _, Switch,
 };
 use mixlive_audio_windows::control::{GainTarget, LiveCommand, MuteTarget, RouteMix, RouteSource};
-use mixlive_audio_windows::config::{AppSource, AuxSource, OutputBinding, PitchConfig, MAX_APPS};
+use mixlive_audio_windows::config::{AppSource, AuxSource, MicSource, OutputBinding, PitchConfig, MAX_APPS, bound_mixes};
 use mixlive_audio_windows::devices::{AppInfo, DeviceInfo};
 use mixlive_audio_windows::plugin::{ChainEdit, EffectSpec, LiveParameter};
 use mixlive_audio_windows::windows::{device_catalog, list_apps};
@@ -24,6 +24,7 @@ use mixlive_effects::{VocalParameter, VocalSettings};
 use crate::{
     aux_editor::{AuxEditor, AuxEvent},
     form::{FormEvent, SceneForm, select_control, selected},
+    mic_editor::{MicEditor, MicEvent},
     output_editor::{OutputEditor, OutputEvent},
     parameter_editor::{ParameterEditor, ParameterEvent},
     pitch_editor::{PitchEditor, PitchEvent},
@@ -120,6 +121,8 @@ enum Operation {
     RefreshApps,
     AddApp(AppSource),
     RemoveApp(usize),
+    MicDevices,
+    SetMic(MicSource),
     AuxDevices,
     SetAux(Option<AuxSource>),
     OutputDevices,
@@ -143,6 +146,8 @@ pub struct MixLive {
     pitch_subscription: Option<Subscription>,
     vocal_editor: Option<Entity<VocalEditor>>,
     vocal_subscription: Option<Subscription>,
+    mic_editor: Option<Entity<MicEditor>>,
+    mic_subscription: Option<Subscription>,
     aux_editor: Option<Entity<AuxEditor>>,
     aux_subscription: Option<Subscription>,
     output_editor: Option<Entity<OutputEditor>>,
@@ -237,6 +242,8 @@ impl MixLive {
             pitch_subscription: None,
             vocal_editor: None,
             vocal_subscription: None,
+            mic_editor: None,
+            mic_subscription: None,
             aux_editor: None,
             aux_subscription: None,
             output_editor: None,
@@ -637,17 +644,44 @@ impl MixLive {
         cx.notify();
     }
 
-    fn install_aux_editor(&mut self, devices: Vec<DeviceInfo>, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.session.aux_source();
-        if let Some(editor) = &self.aux_editor {
+    fn install_mic_editor(&mut self, devices: Vec<DeviceInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.session.microphone() else { return; };
+        let aux = self.session.aux_source();
+        if let Some(editor) = &self.mic_editor {
             editor.update(cx, |editor, cx| {
                 editor.set_devices(devices, window, cx);
-                editor.set_current(current, cx);
+                editor.set_current(current, aux, cx);
             });
             return;
         }
-        let route = &self.session.scene().expect("running Scene").route;
-        let editor = cx.new(|cx| AuxEditor::new(current, (&route.input, route.input_channel), devices, window, cx));
+        let editor = cx.new(|cx| MicEditor::new(current, aux, devices, window, cx));
+        self.mic_subscription = Some(cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
+            match event {
+                MicEvent::Apply(source) => this.perform(Operation::SetMic(source.clone()), window, cx),
+                MicEvent::Refresh => this.perform(Operation::MicDevices, window, cx),
+                MicEvent::Close if this.busy.is_none() => {
+                    this.mic_editor = None;
+                    this.mic_subscription = None;
+                    cx.notify();
+                }
+                MicEvent::Close => {}
+            }
+        }));
+        self.mic_editor = Some(editor);
+        self.workspace_scroll.set_offset(Default::default());
+    }
+
+    fn install_aux_editor(&mut self, devices: Vec<DeviceInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.session.aux_source();
+        let Some(microphone) = self.session.microphone() else { return; };
+        if let Some(editor) = &self.aux_editor {
+            editor.update(cx, |editor, cx| {
+                editor.set_devices(devices, window, cx);
+                editor.set_current(current, (&microphone.input, microphone.channel), cx);
+            });
+            return;
+        }
+        let editor = cx.new(|cx| AuxEditor::new(current, (&microphone.input, microphone.channel), devices, window, cx));
         self.aux_subscription = Some(cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
             match event {
                 AuxEvent::Apply(source) => this.perform(Operation::SetAux(Some(source.clone())), window, cx),
@@ -717,7 +751,7 @@ impl MixLive {
         {
             return;
         }
-        let live_operation = matches!(operation, Operation::Editor { .. } | Operation::Parameters { .. } | Operation::SetParameter { .. } | Operation::EditChain(_) | Operation::SetPitch(_) | Operation::SetVocalSettings(_) | Operation::RefreshApps | Operation::AddApp(_) | Operation::RemoveApp(_) | Operation::AuxDevices | Operation::SetAux(_) | Operation::OutputDevices | Operation::SetOutputs(_));
+        let live_operation = matches!(operation, Operation::Editor { .. } | Operation::Parameters { .. } | Operation::SetParameter { .. } | Operation::EditChain(_) | Operation::SetPitch(_) | Operation::SetVocalSettings(_) | Operation::RefreshApps | Operation::AddApp(_) | Operation::RemoveApp(_) | Operation::MicDevices | Operation::SetMic(_) | Operation::AuxDevices | Operation::SetAux(_) | Operation::OutputDevices | Operation::SetOutputs(_));
         if live_operation && (!self.session.running() || self.picking) {
             return;
         }
@@ -735,6 +769,8 @@ impl MixLive {
             Operation::RefreshApps => "앱 목록 조회 중",
             Operation::AddApp(_) => "앱 추가 중",
             Operation::RemoveApp(_) => "앱 삭제 중",
+            Operation::MicDevices => "마이크 장치 조회 중",
+            Operation::SetMic(_) => "마이크 변경 중",
             Operation::AuxDevices => "AUX 장치 조회 중",
             Operation::SetAux(_) => "AUX 변경 중",
             Operation::OutputDevices => "출력 장치 조회 중",
@@ -754,6 +790,8 @@ impl MixLive {
             self.pitch_subscription = None;
             self.vocal_editor = None;
             self.vocal_subscription = None;
+            self.mic_editor = None;
+            self.mic_subscription = None;
             self.aux_editor = None;
             self.aux_subscription = None;
             self.output_editor = None;
@@ -766,6 +804,9 @@ impl MixLive {
             editor.update(cx, |editor, cx| editor.set_busy(true, window, cx));
         }
         if let Some(editor) = &self.vocal_editor {
+            editor.update(cx, |editor, cx| editor.set_busy(true, window, cx));
+        }
+        if let Some(editor) = &self.mic_editor {
             editor.update(cx, |editor, cx| editor.set_busy(true, window, cx));
         }
         if let Some(editor) = &self.aux_editor {
@@ -782,12 +823,14 @@ impl MixLive {
         let previous_preset = self.session.vocal_settings().map(|settings| settings.preset);
         let previous_apps = self.session.apps().to_vec();
         let previous_aux = self.session.aux_source();
+        let previous_mixes = bound_mixes(&self.session.output_bindings());
         let mut session = std::mem::take(&mut self.session);
         cx.notify();
         cx.spawn_in(window, async move |owner, cx| {
             // These synchronous native calls MUST be outside App/entity update.
             let mut parameters = None;
             let mut apps = None;
+            let mut mic_devices = None;
             let mut aux_devices = None;
             let mut output_devices = None;
             let catalog = match &operation {
@@ -834,6 +877,14 @@ impl MixLive {
                 }
                 Operation::RemoveApp(index) => {
                     let _ = session.remove_app(*index);
+                    None
+                }
+                Operation::MicDevices => {
+                    mic_devices = Some(device_catalog().map(|catalog| catalog.inputs).map_err(|error| error.to_string()));
+                    None
+                }
+                Operation::SetMic(source) => {
+                    let _ = session.set_microphone(source.clone());
                     None
                 }
                 Operation::AuxDevices => {
@@ -896,6 +947,18 @@ impl MixLive {
                     if let Some(apps) = apps {
                         this.install_app_picker(apps, cx);
                     }
+                    if let Some(devices) = mic_devices {
+                        match devices {
+                            Ok(devices) => {
+                                this.session.error = None;
+                                this.install_mic_editor(devices, window, cx);
+                            }
+                            Err(error) => {
+                                this.session.message = "마이크 장치 목록을 읽지 못했습니다. 연결을 확인한 뒤 다시 조회하세요.".into();
+                                this.session.error = Some(error);
+                            }
+                        }
+                    }
                     if let Some(devices) = aux_devices {
                         match devices {
                             Ok(devices) => {
@@ -937,9 +1000,19 @@ impl MixLive {
                             editor.set_busy(false, window, cx);
                         });
                     }
+                    if let Some(editor) = &this.mic_editor {
+                        editor.update(cx, |editor, cx| {
+                            if let Some(microphone) = this.session.microphone() {
+                                editor.set_current(microphone, this.session.aux_source(), cx);
+                            }
+                            editor.set_busy(false, window, cx);
+                        });
+                    }
                     if let Some(editor) = &this.aux_editor {
                         editor.update(cx, |editor, cx| {
-                            editor.set_current(this.session.aux_source(), cx);
+                            if let Some(microphone) = this.session.microphone() {
+                                editor.set_current(this.session.aux_source(), (&microphone.input, microphone.channel), cx);
+                            }
                             editor.set_busy(false, window, cx);
                         });
                     }
@@ -953,7 +1026,8 @@ impl MixLive {
                     // if a later error is reported after the worker acknowledged the edit.
                     let current_preset = this.session.vocal_settings().map(|settings| settings.preset);
                     if !live_operation || current_preset != previous_preset || this.session.apps() != previous_apps
-                        || this.session.aux_source() != previous_aux {
+                        || this.session.aux_source() != previous_aux
+                        || bound_mixes(&this.session.output_bindings()) != previous_mixes {
                         this.install_faders(cx);
                     }
                     cx.notify();
@@ -1296,6 +1370,7 @@ impl MixLive {
                 .into_any_element();
         };
         let route = &scene.route;
+        let microphone = self.session.microphone().expect("selected Scene microphone");
         let mut sources = panel()
             .flex_1()
             .min_w_0()
@@ -1303,12 +1378,17 @@ impl MixLive {
             .child(section_title("01", "소스"))
             .child(device(
                 "내 목소리",
-                &route.input,
+                &microphone.input,
                 format!(
                     "입력 채널 {} · 입력 보정 {:+.1} dB",
-                    route.input_channel, route.input_gain_db
+                    microphone.channel, route.input_gain_db
                 ),
             ));
+        if self.session.running() {
+            sources = sources.child(button("edit-live-mic", "실행 중 마이크 변경", false)
+                .disabled(self.busy.is_some() || self.picking)
+                .on_click(cx.listener(|this, _, window, cx| this.perform(Operation::MicDevices, window, cx))));
+        }
         if let Some(aux) = self.session.aux_source() {
             let trim = self.session.controls().map_or(route.aux_gain_db, |controls| {
                 controls.source_trim_db(RouteSource::Aux).expect("configured AUX")
@@ -1964,6 +2044,11 @@ impl Render for MixLive {
                 body = body.child(editor.clone());
             }
             if self.session.running()
+                && let Some(editor) = &self.mic_editor
+            {
+                body = body.child(editor.clone());
+            }
+            if self.session.running()
                 && let Some(editor) = &self.aux_editor
             {
                 body = body.child(editor.clone());
@@ -1998,7 +2083,7 @@ impl Render for MixLive {
             .child(self.header(cx))
             .child(body)
             .child(div().flex_shrink_0().px_7().py_3().border_t_1().border_color(rgb(BORDER)).text_xs().text_color(rgb(MUTED))
-                .child("일반 정지는 변경값을 버립니다. 정지 후 새 Scene 저장을 선택하면 현재 AUX·앱 소스·출력·믹서·보컬 설정과 VST3 상태를 보존합니다."))
+                .child("일반 정지는 변경값을 버립니다. 정지 후 새 Scene 저장을 선택하면 현재 마이크·AUX·앱 소스·출력·믹서·보컬 설정과 VST3 상태를 보존합니다."))
     }
 }
 

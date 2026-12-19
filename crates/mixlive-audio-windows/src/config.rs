@@ -151,6 +151,18 @@ pub struct AuxSource {
     pub channels: Vec<u16>,
 }
 
+/// The active microphone endpoint and its one-based channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MicSource {
+    pub input: String,
+    pub channel: u16,
+}
+
+/// Enabled logical mixes of a complete binding list. Duplicates are rejected by validation.
+pub fn bound_mixes(bindings: &[OutputBinding]) -> [bool; MAX_MIXES] {
+    std::array::from_fn(|mix| mix == 0 || bindings.iter().any(|binding| binding.mix.index() == mix))
+}
+
 /// One logical mix's physical playback binding. Mixer controls remain unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputBinding {
@@ -365,7 +377,7 @@ pub struct RouteOptions {
     #[arg(long, default_value = "0.35")]
     pub echo_feedback: f32,
     /// Target per-endpoint queue depth, not round-trip latency or a hardware buffer size.
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(10..=100))]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(10..=100))]
     pub queue_ms: u32,
     /// Explicit initial mixer state in the Scene. Direct CLI runs use the normal defaults.
     #[arg(skip)]
@@ -389,9 +401,12 @@ impl RouteOptions {
         }).collect()
     }
 
-    /// Keep the logical mix set and all active/inactive mixer values intact.
+    /// Replace the complete set of destinations. Mixer values and the saved channel
+    /// choice of a removed optional mix stay available but inactive.
     pub fn set_output_bindings(&mut self, bindings: &[OutputBinding]) -> Result<(), String> {
-        validate_output_bindings(bindings, [true, self.send.is_some(), self.broadcast.is_some()])?;
+        validate_output_bindings(bindings, bound_mixes(bindings))?;
+        self.send = None;
+        self.broadcast = None;
         for binding in bindings {
             match binding.mix {
                 RouteMix::Output => {
@@ -399,11 +414,11 @@ impl RouteOptions {
                     self.output_channels.clone_from(&binding.channels);
                 }
                 RouteMix::Send => {
-                    self.send.as_mut().expect("validated active send").clone_from(&binding.output);
+                    self.send = Some(binding.output.clone());
                     self.send_channels.clone_from(&binding.channels);
                 }
                 RouteMix::Broadcast => {
-                    self.broadcast.as_mut().expect("validated active broadcast").clone_from(&binding.output);
+                    self.broadcast = Some(binding.output.clone());
                     self.broadcast_channels.clone_from(&binding.channels);
                 }
             }
@@ -656,6 +671,21 @@ mod tests {
     }
 
     #[test]
+    fn optional_outputs_can_be_added_and_removed_without_losing_saved_mixer_values() {
+        let Command::Check(mut route) = Cli::parse_from(["audio", "check", "--input", "mic", "--output", "phones",
+            "--send", "call", "--send-channels", "2,1", "--send-gain-db", "-7"]).command else { panic!("expected check") };
+        let full = route.output_bindings();
+        route.set_output_bindings(&full[..1]).unwrap();
+        assert!(route.send.is_none() && route.broadcast.is_none());
+        assert_eq!((route.send_channels.as_slice(), route.send_gain_db), ([2, 1].as_slice(), -7.0));
+        let broadcast = OutputBinding { mix: RouteMix::Broadcast, output: "stream".into(), channels: vec![1] };
+        let next = vec![full[0].clone(), broadcast];
+        route.set_output_bindings(&next).unwrap();
+        assert_eq!(route.output_bindings(), next);
+        route.validate().unwrap();
+    }
+
+    #[test]
     fn invalid_output_replacements_leave_every_binding_unchanged() {
         let Command::Check(mut route) = Cli::parse_from(["audio", "check", "--input", "mic", "--output", "phones",
             "--broadcast", "broadcast"]).command else { panic!("expected check") };
@@ -663,10 +693,7 @@ mod tests {
         let mut valid = route.output_bindings();
         valid[0].output = "changed-monitor".into();
         valid[0].channels = vec![2, 1];
-        let mut cases = vec![Vec::new(), vec![valid[0].clone()], vec![valid[0].clone(), valid[0].clone()]];
-        let mut disabled_mix = valid.clone();
-        disabled_mix[1].mix = RouteMix::Send;
-        cases.push(disabled_mix);
+        let mut cases = vec![Vec::new(), vec![valid[1].clone()], vec![valid[0].clone(), valid[0].clone()]];
         let mut overlap = valid.clone();
         overlap[1].output = overlap[0].output.clone();
         cases.push(overlap);

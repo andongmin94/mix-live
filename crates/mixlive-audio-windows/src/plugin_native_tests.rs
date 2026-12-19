@@ -32,16 +32,12 @@ fn wait_for(worker: &mut PluginWorker, health: &Health, frames: u64) {
 
 #[test]
 fn capture_queue_rejects_overflow_and_invalid_input_without_waiting() {
-    let health = Arc::new(Health::default());
-    let (writer, _reader) = RingBuffer::new(2);
-    let mut input = QueuedInput { writer, health: health.clone() };
+    let (mut input, feed) = input_queue(2);
     input.push(&[0.1; 3], Some((TEST_AUX_TAG, &[[0.2, -0.1]; 3])));
-    assert_eq!(health.error(), Some("audio clock queue overflow; stopped instead of building unbounded latency"));
-    let health = Arc::new(Health::default());
-    let (writer, _reader) = RingBuffer::new(2);
-    let mut input = QueuedInput { writer, health: health.clone() };
+    assert_eq!(feed.error(), Some("audio clock queue overflow; stopped instead of building unbounded latency"));
+    let (mut input, feed) = input_queue(2);
     input.push(&[f32::NAN], None);
-    assert!(health.failed());
+    assert!(feed.error().is_some());
 }
 
 #[test]
@@ -807,6 +803,65 @@ fn native_chain_processes_voice_once_and_keeps_aux_and_instances_independent() {
 
 #[test]
 #[ignore = "requires existing MIXLIVE_GAIN_VST3 fixture; no devices/windows"]
+fn native_reactivation_keeps_the_route_state_and_aligned_latency() {
+    let mut plugin = load_effect(&fixture("MIXLIVE_GAIN_VST3"), 48000).unwrap();
+    plugin.set_parameter(0, 0.5).unwrap();
+    let health = Arc::new(Health::default());
+    let controls = Arc::new(LiveControls::new(0.0, [Some(0.0), Some(0.0), None], true, 0, VocalConfig::default()).unwrap());
+    controls.apply("route aux send on".parse().unwrap()).unwrap();
+    let (writer, mut reader) = channel(48000, 48000, 100, 2, health.clone()).unwrap();
+    let capture = Capture::new(VocalChain::new(48000, VocalConfig::default()).unwrap(), 48000,
+        vec![test_output(writer, vec![0, 1], &health)], health.clone(), controls).unwrap();
+    let (mut input, mut worker) = spawn(capture, vec![(plugin, Arc::new(AtomicBool::new(false)))], 48000, 30,
+        health.clone(), test_feeds(true, vec![], &[0, 1])).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let feeding = stop.clone();
+    let feeder = thread::spawn(move || {
+        let start = Instant::now();
+        let mut outputs = Vec::new();
+        let mut packets = 0_u32;
+        while !feeding.load(Ordering::Relaxed) {
+            input.push(&[0.4; 480], Some((TEST_AUX_TAG, &[[0.1; 2]; 480])));
+            for _ in 0..480 { outputs.push(reader.next_frame([1.0; 3])[0]); }
+            packets += 1;
+            thread::sleep((start + Duration::from_millis(10) * packets).saturating_duration_since(Instant::now()));
+        }
+        outputs
+    });
+    let settle = || thread::sleep(Duration::from_millis(150));
+    settle();
+    let instance = worker.slots[0].plugin.clone();
+    // Announced change with the same report: the running processor and PDC stay.
+    worker.reactivate_effect(0).unwrap();
+    settle();
+    assert_eq!(worker.chain.as_ref().unwrap().latency, 0);
+    // The fixture always reports zero. An older cached report makes it a real change,
+    // which replaces the processor and the PDC bank without reloading the plugin.
+    worker.slots[0].latency = 480;
+    worker.chain.as_mut().unwrap().latency = 480;
+    worker.chain.as_mut().unwrap().compensation = 480;
+    worker.reactivate_effect(0).unwrap();
+    settle();
+    let chain = worker.chain.as_ref().unwrap();
+    assert_eq!((chain.latency, chain.compensation, worker.slots[0].latency), (0, 0, 0));
+    assert!(worker.description.contains("total reported latency 0 samples"));
+    assert!(Arc::ptr_eq(&worker.slots[0].plugin, &instance));
+    assert_eq!(instance.lock().unwrap().get_parameter(0).unwrap(), 0.5);
+    worker.poll().unwrap();
+    assert!(!health.failed(), "{:?}", health.error());
+    stop.store(true, Ordering::Relaxed);
+    let outputs = feeder.join().unwrap();
+    // The monitor carries the 0.2 wet voice only: faded twice, never the raw 0.4 microphone.
+    assert!((outputs.last().unwrap() - 0.2).abs() < 0.002);
+    let silent = |sample: f32| sample.abs() < 0.002;
+    let first = outputs.iter().position(|&s| (s - 0.2).abs() < 0.002).unwrap();
+    let gaps = outputs[first..].windows(2).filter(|pair| silent(pair[1]) && !silent(pair[0])).count();
+    assert_eq!(gaps, 2);
+    assert!(outputs.iter().all(|&sample| sample < 0.25));
+}
+
+#[test]
+#[ignore = "requires existing MIXLIVE_GAIN_VST3 fixture; no devices/windows"]
 fn native_control_calls_silence_only_the_voice_and_never_overflow_the_route() {
     let mut plugin = load_effect(&fixture("MIXLIVE_GAIN_VST3"), 48000).unwrap();
     plugin.set_parameter(0, 0.5).unwrap();
@@ -1118,4 +1173,83 @@ fn dry_comparison_preserves_reported_latency_and_crossfades_across_variable_bloc
     assert_eq!(&l[..LATENCY], &[0.0; LATENCY]);
     assert_eq!(&l[LATENCY..], &[1.0; 3]);
     assert_eq!(&r[LATENCY..], &[-0.5; 3]);
+}
+
+#[test]
+fn microphone_replacement_blends_levels_and_ignores_rejected_and_retired_faults() {
+    let health = Arc::new(Health::default());
+    let controls = Arc::new(LiveControls::new(0.0, [Some(0.0), None, None], false, 0, VocalConfig::default()).unwrap());
+    let (writer, _output) = channel(48000, 48000, 100, 1, health.clone()).unwrap();
+    let capture = Capture::new(VocalChain::new(48000, VocalConfig::default()).unwrap(), 48000,
+        vec![test_output(writer, vec![0], &health)], health.clone(), controls.clone()).unwrap();
+    let (mut first, mut worker) = spawn(capture, vec![], 48000, 100, health.clone(), test_feeds(false, vec![], &[0])).unwrap();
+    first.push(&[0.5; 128], None);
+    wait_for(&mut worker, &health, 128);
+
+    let (mut broken, feed) = worker.prepare_microphone().unwrap();
+    broken.push(&[f32::NAN], None);
+    assert!(worker.set_microphone(feed).unwrap_err().contains("before attachment"));
+    first.push(&[0.5; 128], None);
+    wait_for(&mut worker, &health, 256);
+
+    let (mut second, feed) = worker.prepare_microphone().unwrap();
+    assert!(!feed.has_audio());
+    second.push(&[-0.5; 128], None);
+    assert!(feed.has_audio());
+    worker.set_microphone(feed).unwrap();
+    wait_for(&mut worker, &health, 384);
+    first.push(&[f32::NAN], None); // the retired stream can no longer stop the route
+    second.push(&[-0.5; 128], None);
+    wait_for(&mut worker, &health, 512);
+    second.push(&[f32::NAN], None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !health.failed() && Instant::now() < deadline { thread::sleep(Duration::from_millis(1)); }
+    assert!(health.failed());
+    assert!(worker.finish(None).is_err());
+
+    let (mut old, mut current) = input_queue(8);
+    old.push(&[0.5], None);
+    current.pop().unwrap();
+    let (mut new, feed) = input_queue(INPUT_SPLICE + 1);
+    new.push(&[-0.5; INPUT_SPLICE + 1], None);
+    let mut change = InputChange { feed, applied: false };
+    change.apply(&mut current);
+    assert!(change.applied);
+    let mut previous = 0.5;
+    for _ in 0..INPUT_SPLICE {
+        let value = current.pop().unwrap().mic;
+        assert!(value < previous && previous - value < 0.005);
+        previous = value;
+    }
+    assert_eq!(current.pop().unwrap().mic, -0.5);
+}
+
+#[test]
+fn worker_adds_and_removes_an_output_mix_with_its_routing() {
+    let health = Arc::new(Health::default());
+    let controls = Arc::new(LiveControls::new(0.0, [Some(0.0), None, None], true, 0, VocalConfig::default()).unwrap());
+    let (writer, _output) = channel(48000, 48000, 100, 1, health.clone()).unwrap();
+    let capture = Capture::new(VocalChain::new(48000, VocalConfig::default()).unwrap(), 48000,
+        vec![test_output(writer, vec![0], &health)], health.clone(), controls.clone()).unwrap();
+    let (mut input, mut worker) = spawn(capture, vec![], 48000, 100, health.clone(), test_feeds(true, vec![], &[0])).unwrap();
+    worker.set_pitch_config(PitchConfig { strength: 0.7, ..PitchConfig::default() }).unwrap();
+    let monitor = worker.output_bindings().to_vec();
+    let mut both = monitor.clone();
+    both.push(OutputBinding { mix: RouteMix::Send, output: "call".into(), channels: vec![1, 2] });
+    let (writer, _call) = channel(48000, 48000, 100, 1, health.clone()).unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    let call = CaptureOutput::new(writer, vec![1], Arc::new(Health::default()), gate.clone());
+    worker.set_output_bindings(both.clone(), vec![None, Some(call)], vec![(0, 0)], &controls).unwrap();
+    controls.publish_mixes([true, true, false]);
+    assert!(gate.load(Ordering::Acquire));
+    assert_eq!(worker.output_bindings(), both);
+    input.push(&[0.1; 128], Some((TEST_AUX_TAG, &[[0.0; 2]; 128])));
+    wait_for(&mut worker, &health, 128);
+    worker.set_output_bindings(monitor.clone(), vec![None], vec![(0, 0)], &controls).unwrap();
+    controls.publish_mixes([true, false, false]);
+    assert!(!gate.load(Ordering::Acquire));
+    assert_eq!(worker.output_bindings(), monitor);
+    // Later edits still use a delay layout that matches the current topology.
+    worker.set_pitch_config(PitchConfig::default()).unwrap();
+    worker.finish(None).unwrap();
 }

@@ -1,8 +1,8 @@
 //! One worker for the ordered vocal chain; no native plugin calls in device callbacks.
 use super::{ChainEdit, ChainFile, EffectSpec, LiveParameter, ResolvedPlugins};
-use crate::{bridge::{Fault, Health, OutputReader}, process_capture::promote_audio_thread, capture::{Capture, CaptureOutput, PreparedOutputChange, PreparedSourceChange, PreparedPitchChange, PreparedVoiceDelay, VoiceDelayLayout, CAPTURE_BLOCK}, config::{AuxSource, OutputBinding, PitchConfig, PitchScale, MAX_APPS, validate_output_bindings}, control::{AppControls, GainRamp, LiveControls, RouteMix}};
+use crate::{bridge::{Fault, Health, OutputReader}, process_capture::promote_audio_thread, capture::{Capture, CaptureOutput, PreparedOutputChange, PreparedSourceChange, PreparedPitchChange, PreparedVoiceDelay, VoiceDelayLayout, CAPTURE_BLOCK}, config::{AuxSource, OutputBinding, PitchConfig, PitchScale, MAX_APPS, bound_mixes, validate_output_bindings}, control::{AppControls, GainRamp, LiveControls, RouteMix}};
 use mixlive_effects::{PreparedVocalChange, VocalConfig, VocalSettings};
-use mixlive_vst3::editor::flush_editor_changes;
+use mixlive_vst3::{editor::flush_editor_changes, host::prepare_effect_buses};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{path::Path, sync::{Arc, Mutex, MutexGuard, TryLockError, atomic::{AtomicBool, AtomicU64, Ordering}}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use vst3_host::{Parameter, Plugin, PluginWindow, Vst3Host, audio::BusAudioBuffers, plugin::ProcessMode};
@@ -19,6 +19,49 @@ pub(crate) struct QueuedInput {
     writer: Producer<CaptureFrame>,
     health: Arc<Health>,
 }
+
+/// The attached microphone queue. Its stream reports faults to its own health, so only
+/// the attached stream can stop the route; a prepared or retired one cannot.
+pub(crate) struct InputFeed {
+    reader: Consumer<CaptureFrame>,
+    health: Arc<Health>,
+    last: f32,
+    splice: usize,
+}
+impl InputFeed {
+    /// The stream is delivering audio, so attaching it does not starve the mixer.
+    pub fn has_audio(&self) -> bool { self.reader.slots() != 0 }
+    pub fn error(&self) -> Option<&'static str> { self.health.error() }
+
+    fn pop(&mut self) -> Option<CaptureFrame> {
+        let mut frame = self.reader.pop().ok()?;
+        if self.splice != 0 {
+            // Bridge the level step between two unrelated microphone signals.
+            self.splice -= 1;
+            let old = self.splice as f32 / INPUT_SPLICE as f32;
+            frame.mic = frame.mic * (1.0 - old) + self.last * old;
+        } else { self.last = frame.mic; }
+        Some(frame)
+    }
+}
+
+fn input_queue(capacity: usize) -> (QueuedInput, InputFeed) {
+    let (writer, reader) = RingBuffer::new(capacity);
+    let health = Arc::new(Health::default());
+    (QueuedInput { writer, health: health.clone() }, InputFeed { reader, health, last: 0.0, splice: 0 })
+}
+
+struct InputChange { feed: InputFeed, applied: bool }
+impl InputChange {
+    fn apply(&mut self, input: &mut InputFeed) {
+        if self.feed.health.failed() { return; }
+        self.feed.last = input.last;
+        self.feed.splice = INPUT_SPLICE;
+        std::mem::swap(input, &mut self.feed);
+        self.applied = true;
+    }
+}
+
 impl QueuedInput {
     fn push(&mut self, mic: &[f32], aux: Option<(u64, &[[f32; 2]])>) {
         if self.health.failed() { return; }
@@ -45,6 +88,7 @@ impl CaptureSink {
     pub fn push(&mut self, mic: &[f32], aux: Option<(u64, &[[f32; 2]])>) {
         self.0.push(mic, aux);
     }
+    pub fn health(&self) -> Arc<Health> { self.0.health.clone() }
 }
 
 pub(crate) enum AuxFeed {
@@ -87,6 +131,11 @@ pub(crate) struct SourceFeeds {
 /// below the input queue capacity, whose overflow stops the entire route.
 const LOCK_WAIT: Duration = Duration::from_millis(2);
 const LOCK_RETRY: Duration = Duration::from_micros(500);
+/// The input queue normally stays near empty, so its capacity adds no latency. A short
+/// playback queue must not also remove the room that absorbs a late worker.
+const INPUT_CAPACITY_MS: u32 = 30;
+/// Samples used to blend from the last sample of a replaced microphone (5 ms at 48 kHz).
+const INPUT_SPLICE: usize = 240;
 /// Longest continuous control-side hold while reading many parameters.
 const CONTROL_SLICE: Duration = Duration::from_micros(500);
 
@@ -283,6 +332,9 @@ impl Processor {
         Self { plugin, buffers, bypassed, dry, hold, wet: GainRamp::new(rate, 1.0), stalled: false }
     }
 
+    /// A replacement on a running route follows a faded-out one, so it starts silent.
+    fn fade_in(mut self) -> Self { self.wet.snap(0.0); self }
+
     /// Replace the block with this effect's wet output. While a control call owns the
     /// plugin the wet output is silence, never the unprocessed microphone. Only the first
     /// block of a stall waits, so a long native call cannot accumulate input backlog.
@@ -392,9 +444,10 @@ enum ProcessingChange {
     Apps(AppChange),
     Aux(AuxChange),
     Outputs(PreparedOutputChange),
+    Input(InputChange),
 }
 impl ProcessingChange {
-    fn apply(&mut self, capture: &mut Capture, processors: &mut Vec<Option<Processor>>, apps: &mut Vec<Option<OutputReader>>, aux: &mut AuxFeed) {
+    fn apply(&mut self, capture: &mut Capture, processors: &mut Vec<Option<Processor>>, apps: &mut Vec<Option<OutputReader>>, aux: &mut AuxFeed, input: &mut InputFeed) {
         match self {
             Self::Chain(change) => change.apply(capture, processors),
             Self::Pitch { pitch, delays } => {
@@ -405,6 +458,7 @@ impl ProcessingChange {
             Self::Apps(change) => change.apply(capture, apps),
             Self::Aux(change) => change.apply(capture, aux),
             Self::Outputs(change) => capture.apply_output_change(change),
+            Self::Input(change) => change.apply(input),
         }
     }
 }
@@ -427,7 +481,7 @@ struct ProcessingState {
     processors: Vec<Option<Processor>>,
     apps: Vec<Option<OutputReader>>,
     aux: AuxFeed,
-    input: Consumer<CaptureFrame>,
+    input: InputFeed,
     requests: Consumer<ProcessingChange>,
     retired: Producer<ProcessingChange>,
     unreturned: Option<ProcessingChange>,
@@ -504,14 +558,14 @@ fn process_chain<'a>(processors: impl IntoIterator<Item = &'a mut Processor>, le
     true
 }
 
+fn check_latency(latency: u32, rate: u32) -> Result<(), String> {
+    if u64::from(latency) <= u64::from(rate) * 2 { return Ok(()); }
+    Err("VST3 latency exceeds the supported 2-second live bypass/compensation bound".into())
+}
+
 fn prepare_plugin(mut plugin: Plugin, bypassed: Arc<AtomicBool>, rate: u32, index: usize)
     -> Result<(Slot, Processor), String> {
-    let layout = plugin.audio_bus_layout().map_err(|e| e.to_string())?;
-    for buses in [&layout.inputs, &layout.outputs] {
-        if buses.len() != 1 || !buses[0].active || buses[0].channel_count != 2 {
-            return Err(format!("VST3 slot {} requires exactly one active stereo input and output bus; sidechains/multibus are not omitted", index + 1));
-        }
-    }
+    let layout = prepare_effect_buses(&mut plugin).map_err(|error| format!("VST3 slot {} {error}", index + 1))?;
     let buffers = BusAudioBuffers::new(&layout, CAPTURE_BLOCK, f64::from(rate));
     let _ = plugin.take_restart_flags();
     let _ = plugin.take_host_notifications();
@@ -521,9 +575,9 @@ fn prepare_plugin(mut plugin: Plugin, bypassed: Arc<AtomicBool>, rate: u32, inde
     plugin.start_processing().map_err(|e| format!("VST3 slot {}: {e}", index + 1))?;
     // Read the report only after the final rate, state and processing activation.
     let latency = plugin.latency_samples();
-    if u64::from(latency) > u64::from(rate) * 2 {
+    if let Err(error) = check_latency(latency, rate) {
         let _ = plugin.stop_processing();
-        return Err("VST3 latency exceeds the supported 2-second live bypass/compensation bound".into());
+        return Err(error);
     }
     let mut slot = Slot::new(plugin, bypassed.clone(), latency);
     slot.metadata = metadata;
@@ -536,13 +590,13 @@ fn spawn(mut capture: Capture, plugins: Vec<(Plugin, Arc<AtomicBool>)>, rate: u3
     if !(8_000..=192_000).contains(&rate) || !(10..=100).contains(&queue_ms) {
         return Err("invalid VST3 rate/queue capacity".into());
     }
-    let capacity = (rate as usize * queue_ms as usize / 1000).max(CAPTURE_BLOCK * 2);
+    let capacity = (rate as usize * queue_ms.max(INPUT_CAPACITY_MS) as usize / 1000).max(CAPTURE_BLOCK * 2);
     if capture.app_count() != feeds.apps.len() || capture.has_aux() != feeds.aux.has_aux()
         || feeds.aux_source.is_some() != feeds.aux.has_aux() {
         return Err("input feeds do not match the capture sources".into());
     }
     if let Some(error) = feeds.aux.error() { return Err(error.into()); }
-    let (writer, reader) = RingBuffer::<CaptureFrame>::new(capacity);
+    let (input, input_feed) = input_queue(capacity);
     let (requests, changes) = RingBuffer::new(1);
     let (retired, acknowledgments) = RingBuffer::new(1);
     let layout = capture.delay_layout();
@@ -583,7 +637,7 @@ fn spawn(mut capture: Capture, plugins: Vec<(Plugin, Arc<AtomicBool>)>, rate: u3
     }
     feeds.aux.enable(true);
     let mut state = ProcessingState { capture, processors, apps: feeds.apps.into_iter().map(Some).collect(),
-        aux: feeds.aux, input: reader, requests: changes, retired, unreturned: None };
+        aux: feeds.aux, input: input_feed, requests: changes, retired, unreturned: None };
     owner.thread = Some(thread::Builder::new().name("mixlive-vst3-audio".into()).spawn(move || {
         promote_audio_thread(&worker_health, rate);
         let mut mic = [0.0; CAPTURE_BLOCK];
@@ -591,12 +645,13 @@ fn spawn(mut capture: Capture, plugins: Vec<(Plugin, Arc<AtomicBool>)>, rate: u3
         let mut app_buffers = [[[0.0; 2]; CAPTURE_BLOCK]; MAX_APPS];
         while !stop.load(Ordering::Relaxed) && !worker_health.failed() {
             state.aux.propagate_health(&worker_health);
+            state.input.health.propagate_to(&worker_health);
             state.capture.propagate_output_health();
             if worker_health.failed() { break; }
             // An idle queue is still a valid boundary. Native loading and allocation
             // are already complete, and the PDC bank changes with the processor order.
             if let Ok(mut change) = state.requests.pop() {
-                change.apply(&mut state.capture, &mut state.processors, &mut state.apps, &mut state.aux);
+                change.apply(&mut state.capture, &mut state.processors, &mut state.apps, &mut state.aux, &mut state.input);
                 if let Err(rtrb::PushError::Full(change)) = state.retired.push(change) {
                     // One edit is in flight, so this is a broken handoff invariant.
                     // Retain ownership for join instead of freeing buffers here.
@@ -605,10 +660,10 @@ fn spawn(mut capture: Capture, plugins: Vec<(Plugin, Arc<AtomicBool>)>, rate: u3
                     break;
                 }
             }
-            let count = state.input.slots().min(CAPTURE_BLOCK);
+            let count = state.input.reader.slots().min(CAPTURE_BLOCK);
             if count == 0 { thread::sleep(Duration::from_millis(1)); continue; }
             for i in 0..count {
-                let Ok(frame) = state.input.pop() else { worker_health.fail(Fault::Routing); break; };
+                let Some(frame) = state.input.pop() else { worker_health.fail(Fault::Routing); break; };
                 mic[i] = frame.mic; aux[i] = state.aux.next_frame(&frame);
                 for (buffer, reader) in app_buffers.iter_mut().zip(&mut state.apps) {
                     buffer[i] = reader.as_mut().expect("prepared app reader").next_source_frame();
@@ -625,7 +680,7 @@ fn spawn(mut capture: Capture, plugins: Vec<(Plugin, Arc<AtomicBool>)>, rate: u3
         state.capture.set_outputs_enabled(false);
         state
     }).map_err(|e| e.to_string())?);
-    Ok((QueuedInput { writer, health }, owner))
+    Ok((input, owner))
 }
 
 /// Worker is already joined. Always attempt stop, including when the final flush fails.
@@ -635,8 +690,9 @@ fn stop_and_snapshot(plugin: &mut Plugin, save: bool, bypassed: bool) -> Result<
     flushed?;
     stopped?;
     if !save { return Ok(None); }
-    if plugin.take_restart_flags() != Default::default() {
-        return Err("VST3 requested a restart during final state flush".into());
+    // Other requests only concern continued processing, which has just ended.
+    if plugin.take_restart_flags().reload_component() {
+        return Err("VST3 requested a full reload during final state flush".into());
     }
     Ok(Some(EffectSpec { plugin: plugin.info().path.clone(), class_id: Some(plugin.info().uid.clone()),
         state: Some(plugin.save_state().map_err(|e| e.to_string())?), bypassed }))
@@ -667,7 +723,7 @@ impl PluginWorker {
             format!("VST3 slot {}: {} [{}]; reported latency {} samples.\n", index + 1, slot.name,
                 slot.spec.class_id.as_deref().expect("loaded class ID"), slot.latency)
         }));
-        self.description.push_str(&format!("Serial chain: {} effects, total reported latency {} samples ({:.2} ms).\nOutgoing AUX/app send compensation: {} samples ({:.2} ms); monitor adds no compensation. Includes {} samples of built-in pitch latency plus reported VST3 latency, not device or clock alignment.\nOne processing thread/queue, input queue CAPACITY {:.2} ms (not a target delay). Scheduling delay is unmeasured. Chain edits and outgoing compensation change at one block boundary; new plugin/delay histories start empty and removed tails end. Explicit slot bypass blends with latency-aligned dry audio; effects still process. No automatic dry fallback or crash isolation. Restart requests stop the route.",
+        self.description.push_str(&format!("Serial chain: {} effects, total reported latency {} samples ({:.2} ms).\nOutgoing AUX/app send compensation: {} samples ({:.2} ms); monitor adds no compensation. Includes {} samples of built-in pitch latency plus reported VST3 latency, not device or clock alignment.\nOne processing thread/queue, input queue CAPACITY {:.2} ms (not a target delay). Scheduling delay is unmeasured. Chain edits and outgoing compensation change at one block boundary; new plugin/delay histories start empty and removed tails end. Explicit slot bypass blends with latency-aligned dry audio; effects still process. No automatic dry fallback or crash isolation. Latency/bus change requests reactivate only that effect with the voice silent; full reload requests stop the route.",
             self.slots.len(), chain.latency, chain.latency as f64 * 1000.0 / f64::from(chain.rate),
             chain.compensation, chain.compensation as f64 * 1000.0 / f64::from(chain.rate), chain.pitch_latency,
             chain.capacity as f64 * 1000.0 / f64::from(chain.rate)));
@@ -691,14 +747,42 @@ impl PluginWorker {
 
     pub fn output_bindings(&self) -> &[OutputBinding] { &self.output_bindings }
 
-    /// Prepare only endpoint producers. Source, mix, voice and native processing
-    /// retain their current storage and histories through this same worker boundary.
+    /// A queue for a replacement microphone stream at the running sample rate.
+    pub fn prepare_microphone(&self) -> Result<(CaptureSink, InputFeed), String> {
+        let chain = self.chain.as_ref().ok_or("no running audio processor")?;
+        let (input, feed) = input_queue(chain.capacity);
+        Ok((CaptureSink(input), feed))
+    }
+
+    /// An error means that the previous microphone is still attached, unless the route failed.
+    pub fn set_microphone(&mut self, feed: InputFeed) -> Result<(), String> {
+        if self.health.failed() || self.stopped { return Err("audio path has stopped; cannot change the microphone".into()); }
+        if self.thread.is_none() { return Err("no running audio processor".into()); }
+        let ProcessingChange::Input(retired) = self.exchange_change(ProcessingChange::Input(InputChange { feed, applied: false }))? else {
+            unreachable!("serialized microphone change acknowledgment");
+        };
+        if retired.applied { return Ok(()); }
+        Err(format!("new microphone failed before attachment: {}",
+            retired.feed.error().unwrap_or("microphone change was not applied")))
+    }
+
+    /// Prepare endpoint producers and, when an optional mix is added or removed, its routing.
+    /// Sources, voice and native processing keep their histories through this same boundary.
+    /// The caller publishes the new mix set after this commits.
     pub fn set_output_bindings(&mut self, next: Vec<OutputBinding>, outputs: Vec<Option<CaptureOutput>>,
         retained: Vec<(usize, usize)>, controls: &LiveControls) -> Result<(), String> {
         if self.health.failed() || self.stopped { return Err("audio path has stopped; cannot edit outputs".into()); }
-        validate_output_bindings(&next, RouteMix::ALL.map(|mix| controls.has_mix(mix)))?;
-        if self.thread.is_none() || self.chain.is_none() { return Err("no running audio processor".into()); }
-        let change = PreparedOutputChange::new(controls, &self.output_groups, outputs, retained)?;
+        let mixes = bound_mixes(&next);
+        validate_output_bindings(&next, mixes)?;
+        let chain = self.chain.as_ref().ok_or("no running audio processor")?;
+        if self.thread.is_none() { return Err("no running audio processor".into()); }
+        let topology = if mixes == controls.enabled_mixes() { None } else {
+            let latency = usize::try_from(chain.latency + chain.pitch_latency as u64)
+                .map_err(|_| "combined voice latency is too large")?;
+            Some(Box::new(PreparedSourceChange::mixes(controls, &self.apps, mixes, chain.rate, latency)?))
+        };
+        let delay = topology.as_ref().map(|change| (change.delay_layout(), change.compensation()));
+        let change = PreparedOutputChange::new(controls, &self.output_groups, outputs, retained, topology)?;
         let groups = change.output_groups();
         let ProcessingChange::Outputs(retired) = self.exchange_change(ProcessingChange::Outputs(change))? else {
             unreachable!("serialized output change acknowledgment");
@@ -711,6 +795,12 @@ impl PluginWorker {
         // A runtime fault after application still leaves these as the actual bindings.
         self.output_bindings = next;
         self.output_groups = groups;
+        if let Some((layout, compensation)) = delay {
+            let chain = self.chain.as_mut().expect("prepared chain control");
+            chain.layout = layout;
+            chain.compensation = compensation;
+            self.refresh_description();
+        }
         if let Some(error) = self.health.error() { return Err(error.into()); }
         Ok(())
     }
@@ -719,7 +809,6 @@ impl PluginWorker {
     /// and its prepared routing plan. A later runtime error does not undo a commit.
     pub fn set_aux_source(&mut self, next: Option<AuxSource>, feed: AuxFeed, controls: &LiveControls) -> Result<(), String> {
         if self.health.failed() || self.stopped { return Err("audio path has stopped; cannot edit AUX".into()); }
-        if next == self.aux_source { return Ok(()); }
         if next.is_some() != feed.has_aux() || matches!(feed, AuxFeed::Shared(0)) {
             return Err("AUX binding and prepared feed do not match".into());
         }
@@ -1009,6 +1098,7 @@ impl PluginWorker {
             self.health.fail(Fault::Routing);
             return Err("VST3 processing thread stopped unexpectedly".into());
         }
+        let mut reactivate = Vec::new();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let mut plugin = match slot.plugin.try_lock() {
                 Ok(plugin) => plugin,
@@ -1017,16 +1107,74 @@ impl PluginWorker {
                     self.health.fail(Fault::Routing); return Err(format!("VST3 slot {} was poisoned", index + 1));
                 }
             };
-            if plugin.take_restart_flags() != Default::default() {
+            let restart = plugin.take_restart_flags();
+            if restart.reload_component() {
                 self.health.fail(Fault::Routing);
-                return Err(format!("VST3 slot {} requested a restart; configure and start the route again", index + 1));
+                return Err(format!("VST3 slot {} requested a full reload; start the route again", index + 1));
             }
+            if restart.latency_changed() || restart.io_changed() { reactivate.push(index); }
+            if restart.param_titles_changed() || restart.param_id_mapping_changed() {
+                // The next explicit panel access lists the parameters again.
+                slot.metadata = None;
+                slot.parameters = None;
+            } else if restart.param_values_changed() {
+                for parameter in slot.parameters.iter_mut().flatten() { parameter.feedback = false; }
+            }
+            // Remaining flags describe MIDI, names or routing metadata that MixLive does not use.
             // Edits already reach process_bus_audio. Drain UI feedback, do not replay it.
             update_parameter_feedback(&mut slot.parameters, plugin.get_parameter_changes());
             let _ = plugin.take_host_notifications();
             let _ = plugin.take_parameter_edits();
         }
+        for index in reactivate {
+            if let Err(error) = self.reactivate_effect(index) {
+                self.health.fail(Fault::Routing);
+                return Err(format!("VST3 slot {} could not apply its latency/bus change: {error}", index + 1));
+            }
+        }
         Ok(dismissed)
+    }
+
+    /// VST3 allows a latency or bus change only while the component is inactive. Reactivate
+    /// the same instance on its control thread, keeping its state and editor. The voice is
+    /// silent meanwhile; AUX and apps continue.
+    fn reactivate_effect(&mut self, index: usize) -> Result<(), String> {
+        let running = self.voice_running();
+        let chain = self.chain.as_ref().ok_or("no running audio processor")?;
+        let slot = &self.slots[index];
+        let shared = slot.plugin.clone();
+        let _hold = HoldRequest::begin(slot.hold.clone(), running);
+        // Keep the lock until the worker owns matching buffers and delays. Its own wait is bounded.
+        let mut plugin = shared.lock().map_err(|_| "VST3 processing state was poisoned")?;
+        let before = plugin.audio_bus_layout().map_err(|e| e.to_string())?;
+        plugin.stop_processing().map_err(|e| e.to_string())?;
+        // The host reads the latency again only as part of processing setup.
+        plugin.reconfigure(f64::from(chain.rate), CAPTURE_BLOCK).map_err(|e| e.to_string())?;
+        let layout = prepare_effect_buses(&mut plugin).map_err(|e| e.to_string())?;
+        plugin.start_processing().map_err(|e| e.to_string())?;
+        let latency = plugin.latency_samples();
+        check_latency(latency, chain.rate)?;
+        // Changes announced by this reactivation are already included in what was just read.
+        if plugin.take_restart_flags().reload_component() { return Err("the plugin requested a full reload".into()); }
+        // Many plugins announce a change and report the same value again.
+        if latency == slot.latency && layout == before { return Ok(()); }
+        let processor = Processor::new(shared.clone(), slot.hold.clone(),
+            BusAudioBuffers::new(&layout, CAPTURE_BLOCK, f64::from(chain.rate)), slot.bypassed.clone(), chain.rate, latency).fade_in();
+        let total = chain.latency - u64::from(slot.latency) + u64::from(latency);
+        let delays = if total == chain.latency { None } else {
+            Some(chain.layout.prepare(total + chain.pitch_latency as u64, chain.rate)?)
+        };
+        let compensation = delays.as_ref().map_or(chain.compensation, PreparedVoiceDelay::compensation);
+        let mut processors: Vec<_> = std::iter::repeat_with(|| None).take(self.slots.len()).collect();
+        processors[index] = Some(processor);
+        let retained = (0..self.slots.len()).filter(|&other| other != index).map(|other| (other, other)).collect();
+        drop(self.exchange_change(ProcessingChange::Chain(ChainChange { processors, retained, delays }))?);
+        self.slots[index].latency = latency;
+        let chain = self.chain.as_mut().expect("prepared chain control");
+        chain.latency = total;
+        chain.compensation = compensation;
+        self.refresh_description();
+        Ok(())
     }
 
     fn shutdown(&mut self, save: bool) -> Result<Option<ChainFile>, String> {
@@ -1041,7 +1189,6 @@ impl PluginWorker {
             let mut plugin = slot.plugin.lock().unwrap_or_else(|poisoned| {
                 self.health.fail(Fault::Routing); poisoned.into_inner()
             });
-            if plugin.take_restart_flags() != Default::default() { self.health.fail(Fault::Routing); }
             match stop_and_snapshot(&mut plugin, save && !self.health.failed(), slot.bypassed.load(Ordering::Relaxed)) {
                 Ok(Some(effect)) => effects.push(effect),
                 Ok(None) => {},

@@ -54,6 +54,8 @@ pub struct Health {
     /// Windows refused raised scheduling for an audio thread. Audio continues, with less
     /// protection from CPU load; this is a diagnostic, not a fault.
     pub priority_denied: AtomicBool,
+    /// Discontinuities reported by attached device streams, which keep running.
+    pub device_glitches: AtomicU64,
     pub captured_frames: AtomicU64,
     pub input_peak: AtomicU32,
     pub aux_peak: AtomicU32,
@@ -67,6 +69,9 @@ impl Health {
     /// Only a currently attached source or output forwards its first fault to route health.
     pub(crate) fn propagate_to(&self, target: &Health) {
         if self.priority_denied.load(Ordering::Relaxed) { target.priority_denied.store(true, Ordering::Relaxed); }
+        if self.device_glitches.load(Ordering::Relaxed) != 0 {
+            target.device_glitches.fetch_add(self.device_glitches.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        }
         let fault = self.fault.load(Ordering::Relaxed);
         if fault != 0 { let _ = target.fault.compare_exchange(0, fault, Ordering::Relaxed, Ordering::Relaxed); }
     }

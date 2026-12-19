@@ -12,6 +12,8 @@ use crate::{
     ui::{DANGER, MUTED, button, panel},
 };
 
+const PLACEHOLDER: &str = "AUX 입력 장치 선택";
+
 pub enum AuxEvent {
     Apply(AuxSource),
     Remove,
@@ -35,7 +37,7 @@ impl AuxEditor {
     pub fn new(current: Option<AuxSource>, microphone: (&str, u16), devices: Vec<DeviceInfo>,
         window: &mut Window, cx: &mut Context<Self>) -> Self {
         let id = current.as_ref().map(|source| source.input.as_str());
-        let items = device_items(&devices, id);
+        let items = device_items(&devices, PLACEHOLDER, id);
         let input = cx.new(|cx| SelectState::new(items, cx).default_value(id.unwrap_or("")));
         let channel_text = current.as_ref().map_or_else(|| "1,2".into(), |source| channels_text(&source.channels));
         let channels = text_input("실행 중 AUX 채널", &channel_text, window, cx);
@@ -55,7 +57,7 @@ impl AuxEditor {
     /// Refresh availability without substituting another ID or losing channel edits.
     pub fn set_devices(&mut self, devices: Vec<DeviceInfo>, window: &mut Window, cx: &mut Context<Self>) {
         let selected = selected(&self.input, cx);
-        let items = device_items(&devices, selected.as_deref());
+        let items = device_items(&devices, PLACEHOLDER, selected.as_deref());
         self.devices = devices;
         self.input.update(cx, |state, cx| state.set_items(items, window, cx));
         cx.notify();
@@ -69,8 +71,9 @@ impl AuxEditor {
     }
 
     /// Acknowledged bindings update the current label, not an unapplied draft.
-    pub fn set_current(&mut self, current: Option<AuxSource>, cx: &mut Context<Self>) {
+    pub fn set_current(&mut self, current: Option<AuxSource>, microphone: (&str, u16), cx: &mut Context<Self>) {
         self.current = current;
+        self.microphone = (microphone.0.to_owned(), microphone.1);
         cx.notify();
     }
 
@@ -83,8 +86,8 @@ impl AuxEditor {
     }
 }
 
-fn device_items(devices: &[DeviceInfo], selected: Option<&str>) -> Vec<SelectItem> {
-    let mut items = vec![SelectItem::new("", "AUX 입력 장치 선택")];
+pub(crate) fn device_items(devices: &[DeviceInfo], placeholder: &'static str, selected: Option<&str>) -> Vec<SelectItem> {
+    let mut items = vec![SelectItem::new("", placeholder)];
     items.extend(devices.iter().map(|device| {
         let label = if device.config.is_err() { format!("사용할 수 없는 장치 · {}", device.name) }
             else { device.name.clone() };

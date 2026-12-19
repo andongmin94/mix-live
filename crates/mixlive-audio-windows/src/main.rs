@@ -151,7 +151,7 @@ mod device {
             println!("Loading a trusted native VST3 chain in this process. A plugin crash/hang is not isolated. Reported VST3 latency is compensated on outgoing AUX/app sends, not monitoring; all processing must finish before shutdown can complete.");
         }
         if !plugin.editors.is_empty() {
-            println!("Opening selected LIVE plugin editors. Closing a window keeps audio running. Restart/bus/latency requests stop the route. Use stop or the session time limit to finish.");
+            println!("Opening selected LIVE plugin editors. Closing a window keeps audio running. Full reload requests stop the route; latency/bus changes briefly silence the voice. Use stop or the session time limit to finish.");
         }
         let mut active = prepared.start(plugin)?;
         for line in &active.timing { println!("{line}"); }

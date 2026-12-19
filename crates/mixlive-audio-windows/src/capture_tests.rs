@@ -46,7 +46,7 @@ fn live_output_change_preserves_retained_queue_gain_limiter_and_voice_history() 
             let (monitor, monitor_reader) = output_port(&[0], false);
             let (call, call_reader) = output_port(&[1], false);
             let mut change = PreparedOutputChange::new(&controls, &edited.output_groups(),
-                vec![None, Some(monitor), Some(call)], vec![(1, 0)]).unwrap();
+                vec![None, Some(monitor), Some(call)], vec![(1, 0)], None).unwrap();
             assert_eq!(change.output_groups(), vec![vec![2], vec![0], vec![1]]);
             edited.apply_output_change(&mut change);
             assert!(change.applied() && change.error().is_none());
@@ -87,7 +87,7 @@ fn live_output_split_and_join_map_sparse_mix_slots_and_start_empty_queues() {
     let monitor_gate = monitor.enabled.clone();
     let broadcast_gate = broadcast.enabled.clone();
     let retired_health = broadcast.health.clone();
-    let mut split = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(monitor), Some(broadcast)], vec![]).unwrap();
+    let mut split = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(monitor), Some(broadcast)], vec![], None).unwrap();
     capture.apply_output_change(&mut split);
     assert!(split.applied() && !old_gate.load(Ordering::Acquire));
     assert_eq!(capture.output_groups(), vec![vec![0], vec![2]]);
@@ -102,7 +102,7 @@ fn live_output_split_and_join_map_sparse_mix_slots_and_start_empty_queues() {
         assert!((actual - expected).abs() < 0.001);
     }
     let (joined, mut joined_reader) = output_port(&[2, 0], false);
-    let mut join = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(joined)], vec![]).unwrap();
+    let mut join = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(joined)], vec![], None).unwrap();
     capture.apply_output_change(&mut join);
     assert!(join.applied() && !monitor_gate.load(Ordering::Acquire) && !broadcast_gate.load(Ordering::Acquire));
     assert_eq!(capture.output_groups(), vec![vec![2, 0]]);
@@ -127,21 +127,21 @@ fn output_preparation_requires_an_exact_active_mix_partition_and_valid_retention
     }
     let current = vec![vec![0], vec![2]];
     for retained in [vec![(0, 0), (0, 1)], vec![(0, 0), (2, 1)], vec![(0, 0)], vec![(0, 0), (1, 2)]] {
-        assert!(PreparedOutputChange::new(&controls, &current, vec![None, None], retained).is_err());
+        assert!(PreparedOutputChange::new(&controls, &current, vec![None, None], retained, None).is_err());
     }
-    assert!(PreparedOutputChange::new(&controls, &current, vec![Some(output_port(&[0], false).0)], vec![]).is_err());
+    assert!(PreparedOutputChange::new(&controls, &current, vec![Some(output_port(&[0], false).0)], vec![], None).is_err());
     assert!(PreparedOutputChange::new(&controls, &current,
-        vec![Some(output_port(&[0, 2], false).0), None], vec![(1, 1)]).is_err());
+        vec![Some(output_port(&[0, 2], false).0), None], vec![(1, 1)], None).is_err());
     let (mut wrong_lanes, _reader) = output_port(&[0], false);
     wrong_lanes.mixes.push(2);
-    assert!(PreparedOutputChange::new(&controls, &current, vec![Some(wrong_lanes)], vec![]).is_err());
+    assert!(PreparedOutputChange::new(&controls, &current, vec![Some(wrong_lanes)], vec![], None).is_err());
 
     let (monitor, _monitor_reader) = output_port(&[0], true);
     let (broadcast, _broadcast_reader) = output_port(&[2], true);
     let gates = [monitor.enabled.clone(), broadcast.enabled.clone()];
     let mut capture = Capture::new(VocalChain::new(48000, VocalConfig::default()).unwrap(), 48000,
         vec![monitor, broadcast], Arc::new(Health::default()), controls.clone()).unwrap();
-    let mut stale = PreparedOutputChange::new(&controls, &[vec![2], vec![0]], vec![None, None], vec![(0, 0), (1, 1)]).unwrap();
+    let mut stale = PreparedOutputChange::new(&controls, &[vec![2], vec![0]], vec![None, None], vec![(0, 0), (1, 1)], None).unwrap();
     capture.apply_output_change(&mut stale);
     assert!(!stale.applied() && stale.error().is_some());
     assert_eq!(capture.output_groups(), current);
@@ -159,7 +159,7 @@ fn output_health_rejects_preparation_and_ignores_retired_or_disabled_callbacks()
     let (failed, _failed_reader) = output_port(&[0], false);
     let failed_gate = failed.enabled.clone();
     failed.health.fail(Fault::Device);
-    let mut rejected = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(failed)], vec![]).unwrap();
+    let mut rejected = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(failed)], vec![], None).unwrap();
     capture.apply_output_change(&mut rejected);
     assert!(!rejected.applied() && rejected.error().is_some());
     assert!(old_gate.load(Ordering::Acquire) && !failed_gate.load(Ordering::Acquire));
@@ -168,7 +168,7 @@ fn output_health_rejects_preparation_and_ignores_retired_or_disabled_callbacks()
     let (fresh, _fresh_reader) = output_port(&[0], false);
     let fresh_health = fresh.health.clone();
     let fresh_gate = fresh.enabled.clone();
-    let mut accepted = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(fresh)], vec![]).unwrap();
+    let mut accepted = PreparedOutputChange::new(&controls, &capture.output_groups(), vec![Some(fresh)], vec![], None).unwrap();
     capture.apply_output_change(&mut accepted);
     assert!(accepted.applied() && accepted.error().is_none());
     assert!(!old_gate.load(Ordering::Acquire) && fresh_gate.load(Ordering::Acquire));
@@ -1375,4 +1375,56 @@ fn live_pitch_toggles_and_settings_keep_vst3_delay_and_outgoing_alignment() {
         assert_eq!(f32::from_bits(health.input_peak.load(Ordering::Relaxed)), 0.5);
         assert!(!health.failed());
     }
+}
+
+#[test]
+fn adding_and_removing_a_mix_keeps_the_monitor_identical_and_starts_the_new_mix_with_voice_only() {
+    let setup = || {
+        let controls = Arc::new(LiveControls::new(0.0, [Some(0.0), None, None], true, 1, VocalConfig::default()).unwrap());
+        for command in ["route aux output on", "route app1 output on"] { controls.apply(command.parse().unwrap()).unwrap(); }
+        let (monitor, reader) = output_port(&[0], true);
+        let mut capture = Capture::new(VocalChain::new(48000, VocalConfig::default()).unwrap(), 48000,
+            vec![monitor], Arc::new(Health::default()), controls.clone()).unwrap();
+        capture.prepare_voice_delay(71, 48000).unwrap();
+        (capture, controls, reader)
+    };
+    let (mut edited, controls, mut monitor) = setup();
+    let (mut reference, _reference_controls, mut expected) = setup();
+    let mut broadcast_reader = None;
+    let mut broadcast_peak = 0.0_f32;
+    for block in 0..60 {
+        if block == 20 || block == 40 {
+            let adding = block == 20;
+            let next = [true, false, adding];
+            if adding { controls.reset_inactive_mix(RouteMix::Broadcast); }
+            let topology = PreparedSourceChange::mixes(&controls, &edited.app_controls(), next, 48000, 71).unwrap();
+            let outputs = if adding {
+                let (port, reader) = output_port(&[2], false);
+                broadcast_reader = Some(reader);
+                vec![None, Some(port)]
+            } else { vec![None] };
+            let mut change = PreparedOutputChange::new(&controls, &edited.output_groups(), outputs, vec![(0, 0)],
+                Some(Box::new(topology))).unwrap();
+            edited.apply_output_change(&mut change);
+            assert!(change.applied(), "{:?}", change.error());
+            controls.publish_mixes(next);
+            assert_eq!(edited.output_groups(), if adding { vec![vec![0], vec![2]] } else { vec![vec![0]] });
+        }
+        let mic: Vec<_> = (0..128).map(|i| ((block * 128 + i) as f32 * 0.03).sin() * 0.2).collect();
+        let aux = [[0.15, -0.05]; 128];
+        let app = [[0.02, 0.04]; 128];
+        edited.push(&mic, Some(&aux), &[&app]);
+        reference.push(&mic, Some(&aux), &[&app]);
+        for _ in 0..128 {
+            assert_eq!(monitor.next_frame([1.0; 3]), expected.next_frame([1.0; 3]), "block {block}");
+            // Equal channels prove that neither AUX nor the app reached the new mix.
+            if let Some(reader) = broadcast_reader.as_mut().filter(|_| block < 40) {
+                let frame = reader.next_frame([1.0; 3]);
+                assert!((frame[0] - frame[1]).abs() < 1e-6);
+                broadcast_peak = broadcast_peak.max(frame[0].abs());
+            }
+        }
+    }
+    assert!(broadcast_peak > 0.1);
+    assert!(!edited.health.failed() && !reference.health.failed());
 }

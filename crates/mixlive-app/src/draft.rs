@@ -1,7 +1,7 @@
 //! Editable startup devices and sound in the existing schema. This layer has no device I/O.
 
 use mixlive_audio_windows::{
-    config::{AppSource, AuxDestination, AuxSource, InputMap, OutputBinding, OutputMap, RouteOptions, MAX_MIXES, validate_output_bindings},
+    config::{AppSource, AuxDestination, AuxSource, InputMap, MicSource, OutputBinding, OutputMap, RouteOptions, bound_mixes, validate_output_bindings},
     control::{MixSettings, RouteMix},
     devices::{DeviceCatalog, DeviceConfig, DeviceInfo, resolve_apps},
     scene::AudioScene,
@@ -53,7 +53,7 @@ impl Default for SceneDraft {
             aux_channels: "1,2".into(),
             aux_gain_db: "-12".into(),
             aux_to: "send".into(),
-            queue_ms: "30".into(),
+            queue_ms: "10".into(),
             mix: MixSettings::default(),
             sound: SoundDraft::default(),
         }
@@ -266,20 +266,37 @@ pub(crate) fn auxiliary_source(
     Ok(AuxSource { input: input.to_owned(), channels })
 }
 
-/// Resolve all active output choices together, including shared-endpoint channel
-/// overlap. Runtime preparation rechecks the actual device and configuration.
+/// Live microphone choice. The running sample rate is checked against the actual device.
+pub(crate) fn microphone_source(
+    input: Option<&str>, channel_text: &str, devices: &[DeviceInfo], aux: Option<&AuxSource>,
+) -> Result<MicSource, String> {
+    let input = input.filter(|id| !id.is_empty()).ok_or("마이크 장치를 선택하세요.")?;
+    let device = devices.iter().find(|device| device.id == input)
+        .ok_or("선택한 마이크가 현재 목록에 없습니다. 장치 목록을 새로고침하세요.")?;
+    let count = configuration(device)?.channels;
+    let channel = channel_text.trim().parse::<u16>().ok().filter(|channel| (1..=count).contains(channel))
+        .ok_or_else(|| format!("마이크 채널은 1~{count} 중 하나를 입력하세요."))?;
+    if aux.is_some_and(|aux| aux.input == input && aux.channels.contains(&channel)) {
+        return Err("현재 AUX가 사용하는 채널과 겹치지 않는 마이크 채널을 선택하세요.".into());
+    }
+    Ok(MicSource { input: input.to_owned(), channel })
+}
+
+/// Resolve all output choices together, including shared-endpoint channel overlap. A call or
+/// broadcast output without a device is off. Runtime preparation rechecks the actual device.
 pub(crate) fn output_bindings(
-    drafts: &[(RouteMix, Option<String>, String)], devices: &[DeviceInfo], enabled: [bool; MAX_MIXES],
+    drafts: &[(RouteMix, Option<String>, String)], devices: &[DeviceInfo],
 ) -> Result<Vec<OutputBinding>, String> {
     let mut bindings = Vec::with_capacity(drafts.len());
     for (mix, id, channel_text) in drafts {
+        if *mix != RouteMix::Output && id.as_deref().is_none_or(str::is_empty) { continue; }
         let label = match mix { RouteMix::Output => "모니터 출력", RouteMix::Send => "통화 출력", RouteMix::Broadcast => "방송 출력" };
         let device = selected(id, devices, label)?;
         let channels = channels(channel_text)?;
         OutputMap::new(&channels, configuration(device)?.channels)?;
         bindings.push(OutputBinding { mix: *mix, output: device.id.clone(), channels });
     }
-    validate_output_bindings(&bindings, enabled)?;
+    validate_output_bindings(&bindings, bound_mixes(&bindings))?;
     Ok(bindings)
 }
 
@@ -339,18 +356,32 @@ mod tests {
             (RouteMix::Send, Some("shared".into()), "3".into()),
             (RouteMix::Broadcast, Some("shared".into()), "6,5".into()),
         ];
-        assert_eq!(output_bindings(&drafts, &devices, [true; MAX_MIXES]).unwrap(), vec![
+        assert_eq!(output_bindings(&drafts, &devices).unwrap(), vec![
             OutputBinding { mix: RouteMix::Output, output: "shared".into(), channels: vec![2, 1] },
             OutputBinding { mix: RouteMix::Send, output: "shared".into(), channels: vec![3] },
             OutputBinding { mix: RouteMix::Broadcast, output: "shared".into(), channels: vec![6, 5] },
         ]);
         drafts[1] = (RouteMix::Send, Some("separate".into()), "1,2".into());
-        assert_eq!(output_bindings(&drafts, &devices, [true; MAX_MIXES]).unwrap()[1],
+        assert_eq!(output_bindings(&drafts, &devices).unwrap()[1],
             OutputBinding { mix: RouteMix::Send, output: "separate".into(), channels: vec![1, 2] });
-        drafts.remove(1);
-        let bindings = output_bindings(&drafts, &devices, [true, false, true]).unwrap();
+        drafts[1].1 = Some(String::new());
+        let bindings = output_bindings(&drafts, &devices).unwrap();
         assert_eq!(bindings.iter().map(|binding| binding.mix).collect::<Vec<_>>(), [RouteMix::Output, RouteMix::Broadcast]);
-        assert!(output_bindings(&drafts, &devices, [true; MAX_MIXES]).is_err());
+        drafts[0].1 = None;
+        assert!(output_bindings(&drafts, &devices).is_err());
+    }
+
+    #[test]
+    fn live_microphone_selection_validates_device_channel_and_aux_overlap() {
+        let devices = vec![device("mic", 2), device("line", 4)];
+        let aux = AuxSource { input: "line".into(), channels: vec![3, 4] };
+        assert_eq!(microphone_source(Some("line"), " 2 ", &devices, Some(&aux)).unwrap(),
+            MicSource { input: "line".into(), channel: 2 });
+        assert!(microphone_source(Some("line"), "3", &devices, Some(&aux)).unwrap_err().contains("AUX"));
+        assert!(microphone_source(Some("mic"), "2", &devices, Some(&aux)).is_ok());
+        for (id, channel) in [(None, "1"), (Some(""), "1"), (Some("missing"), "1"), (Some("mic"), "0"), (Some("mic"), "3"), (Some("mic"), "1,2")] {
+            assert!(microphone_source(id, channel, &devices, None).is_err());
+        }
     }
 
     #[test]
@@ -363,24 +394,23 @@ mod tests {
                 (RouteMix::Output, Some("shared".into()), "1,2".into()),
                 (RouteMix::Send, Some("shared".into()), channels.into()),
             ];
-            assert!(output_bindings(&drafts, &devices, [true, true, false]).is_err());
+            assert!(output_bindings(&drafts, &devices).is_err());
         }
-        let enabled = [true, false, false];
         for id in [None, Some(""), Some("missing"), Some("Same display name")] {
             let drafts = [(RouteMix::Output, id.map(str::to_owned), "1,2".into())];
-            assert!(output_bindings(&drafts, &devices, enabled).is_err());
+            assert!(output_bindings(&drafts, &devices).is_err());
         }
         for channels in ["", "abc", "0", "5", "1,1", "1,2,3", "-1"] {
             let drafts = [(RouteMix::Output, Some("shared".into()), channels.into())];
-            assert!(output_bindings(&drafts, &devices, enabled).is_err());
+            assert!(output_bindings(&drafts, &devices).is_err());
         }
         let drafts = [(RouteMix::Output, Some("unavailable".into()), "1,2".into())];
-        assert!(output_bindings(&drafts, &devices, enabled).unwrap_err().contains("unsupported output format"));
+        assert!(output_bindings(&drafts, &devices).unwrap_err().contains("unsupported output format"));
         let duplicates = [
             (RouteMix::Output, Some("shared".into()), "1".into()),
             (RouteMix::Output, Some("shared".into()), "2".into()),
         ];
-        assert!(output_bindings(&duplicates, &devices, enabled).is_err());
+        assert!(output_bindings(&duplicates, &devices).is_err());
     }
 
     fn catalog() -> DeviceCatalog {

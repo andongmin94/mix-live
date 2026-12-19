@@ -586,7 +586,7 @@ impl DeviceSetup {
                             .child(self.setting("initial-send-gain", "추가 송출 시작 음량", &self.send_gain, "−96~0 dB · 통화 송출 추가 감쇠", window, cx))
                             .child(self.setting("initial-broadcast-gain", "방송 송출 시작 음량", &self.broadcast_gain, "−96~0 dB · 방송 송출 추가 감쇠", window, cx))
                             .child(self.setting("initial-aux-gain", "AUX 입력 음량", &self.aux_gain, "−96~0 dB · AUX를 섞기 전 감쇠", window, cx))
-                            .child(self.setting("initial-queue", "장치별 queue 목표", &self.queue_ms, "10~100 ms · 하드웨어 버퍼나 실측 왕복 지연이 아닙니다", window, cx)),
+                            .child(self.setting("initial-queue", "장치별 queue 목표", &self.queue_ms, "10~100 ms · 소리가 끊기면 20이나 30으로 올리세요. 실측 왕복 지연이 아닙니다", window, cx)),
                     )
                     .child(div().text_xs().text_color(rgb(MUTED))
                         .child("저장된 시작 설정입니다. 실행 중 바꾼 음소거·음량·경로를 가져오지 않습니다.")),

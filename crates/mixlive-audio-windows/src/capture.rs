@@ -59,6 +59,8 @@ pub(crate) struct PreparedOutputChange {
     current_groups: Vec<Vec<usize>>,
     next_groups: Vec<Vec<usize>>,
     retained: Vec<(usize, usize)>,
+    // Present only when mixes are added or removed. Applied with the same boundary.
+    topology: Option<Box<PreparedSourceChange>>,
     applied: bool,
     error: Option<&'static str>,
 }
@@ -66,9 +68,10 @@ pub(crate) struct PreparedOutputChange {
 #[cfg(any(windows, test))]
 impl PreparedOutputChange {
     pub(crate) fn new(controls: &LiveControls, current_groups: &[Vec<usize>], mut next: Vec<Option<CaptureOutput>>,
-        retained: Vec<(usize, usize)>) -> Result<Self, String> {
-        let slots: Vec<_> = controls.mixes().map(RouteMix::index).collect();
-        validate_output_partition(current_groups.iter().map(Vec::as_slice), &slots)?;
+        retained: Vec<(usize, usize)>, topology: Option<Box<PreparedSourceChange>>) -> Result<Self, String> {
+        let current_slots: Vec<_> = controls.mixes().map(RouteMix::index).collect();
+        let slots = topology.as_ref().map_or_else(|| current_slots.clone(), |change| change.mix_slots.clone());
+        validate_output_partition(current_groups.iter().map(Vec::as_slice), &current_slots)?;
         let mut groups: Vec<_> = next.iter().map(|output| output.as_ref().map(|output| output.mixes.as_slice())).collect();
         let mut seen = [false; MAX_MIXES];
         for &(from, to) in &retained {
@@ -83,8 +86,8 @@ impl PreparedOutputChange {
         validate_output_partition(groups.into_iter().flatten(), &slots)?;
         for output in next.iter_mut().flatten() { output.map_mixes(&slots)?; }
         let current_groups = current_groups.iter().map(|group| group.iter().map(|mix|
-            slots.iter().position(|slot| slot == mix).expect("validated current output mix")).collect()).collect();
-        Ok(Self { outputs: next, current_groups, next_groups, retained, applied: false, error: None })
+            current_slots.iter().position(|slot| slot == mix).expect("validated current output mix")).collect()).collect();
+        Ok(Self { outputs: next, current_groups, next_groups, retained, topology, applied: false, error: None })
     }
 
     pub(crate) fn applied(&self) -> bool { self.applied }
@@ -167,6 +170,7 @@ impl PreparedPitchChange {
 #[cfg(any(windows, test))]
 pub(crate) struct PreparedSourceChange {
     engine: Engine,
+    mix_slots: Vec<usize>,
     aux_enabled: bool,
     reset_aux: bool,
     aux_changed: bool,
@@ -189,18 +193,27 @@ impl PreparedSourceChange {
     pub(crate) fn apps(controls: &LiveControls, current: &[Arc<AppControls>],
         next: Vec<Arc<AppControls>>, rate: u32, total_voice_latency: usize) -> Result<Self, String> {
         let has_aux = controls.has_aux();
-        Self::prepare(controls, (has_aux, current), (has_aux, next), rate, total_voice_latency, true)
+        Self::prepare(controls, (has_aux, current), (has_aux, next), controls.enabled_mixes(), rate, total_voice_latency, true)
+    }
+
+    /// Same sources, another set of destination mixes. Retained mixes keep their routes,
+    /// ramps and delay histories; a new mix starts with empty ones.
+    pub(crate) fn mixes(controls: &LiveControls, apps: &[Arc<AppControls>],
+        next: [bool; MAX_MIXES], rate: u32, total_voice_latency: usize) -> Result<Self, String> {
+        if !next[0] { return Err("a monitor mix is required".into()); }
+        let has_aux = controls.has_aux();
+        Self::prepare(controls, (has_aux, apps), (has_aux, apps.to_vec()), next, rate, total_voice_latency, true)
     }
 
     /// An AUX request always creates a new capture identity, including a change
     /// between channels on the same device. Its old delay history must end here.
     pub(crate) fn aux(controls: &LiveControls, apps: &[Arc<AppControls>],
         next_aux: bool, rate: u32, total_voice_latency: usize) -> Result<Self, String> {
-        Self::prepare(controls, (controls.has_aux(), apps), (next_aux, apps.to_vec()), rate, total_voice_latency, false)
+        Self::prepare(controls, (controls.has_aux(), apps), (next_aux, apps.to_vec()), controls.enabled_mixes(), rate, total_voice_latency, false)
     }
 
     fn prepare(controls: &LiveControls, current: (bool, &[Arc<AppControls>]),
-        next: (bool, Vec<Arc<AppControls>>), rate: u32, total_voice_latency: usize, keep_aux_delay: bool) -> Result<Self, String> {
+        next: (bool, Vec<Arc<AppControls>>), next_mixes: [bool; MAX_MIXES], rate: u32, total_voice_latency: usize, keep_aux_delay: bool) -> Result<Self, String> {
         let (current_aux, current) = current;
         let (next_aux, next) = next;
         if !(8_000..=192_000).contains(&rate) { return Err("unsupported capture sample rate".into()); }
@@ -213,7 +226,8 @@ impl PreparedSourceChange {
                 return Err("application routing contains a duplicate source identity".into());
             }
         }
-        let mix_slots: Vec<_> = controls.mixes().map(RouteMix::index).collect();
+        let current_mixes: Vec<_> = controls.mixes().map(RouteMix::index).collect();
+        let mix_slots: Vec<_> = (0..MAX_MIXES).filter(|&mix| next_mixes[mix]).collect();
         let mix_count = mix_slots.len();
         let source_slots = source_slots(next_aux, next.len());
         let route_count = source_slots.len() * mix_count;
@@ -227,7 +241,11 @@ impl PreparedSourceChange {
             }
         }
         let retained_routes: Vec<_> = retained_sources.iter().flat_map(|&(next, old)| {
-            (0..mix_count).map(move |mix| (next * mix_count + mix, old * mix_count + mix))
+            let (mix_slots, current_mixes) = (&mix_slots, &current_mixes);
+            mix_slots.iter().enumerate().filter_map(move |(to, slot)| {
+                let from = current_mixes.iter().position(|current| current == slot)?;
+                Some((next * mix_count + to, old * current_mixes.len() + from))
+            })
         }).collect();
         let retained_delays: Vec<_> = retained_routes.iter().copied().filter(|&(next, _)| {
             keep_aux_delay || source_slots[next / mix_count] != RouteSource::Aux.index()
@@ -253,7 +271,7 @@ impl PreparedSourceChange {
             source_mutes[aux] = GainRamp::new(rate, 1.0);
             source_trims[aux] = GainRamp::new(rate, 10.0_f32.powf(-12.0 / 20.0));
         }
-        Ok(Self { engine, aux_enabled: next_aux, reset_aux, aux_changed: !keep_aux_delay, app_controls: next, source_slots, source_mutes, source_trims,
+        Ok(Self { engine, mix_slots, aux_enabled: next_aux, reset_aux, aux_changed: !keep_aux_delay, app_controls: next, source_slots, source_mutes, source_trims,
             route_count, route_ramps, retained_sources, retained_routes, retained_delays, layout,
             voice_latency: total_voice_latency, compensation })
     }
@@ -404,6 +422,16 @@ impl Capture {
         }
         for &(from, to) in &prepared.retained { prepared.outputs[to] = self.outputs[from].take(); }
         self.set_outputs_enabled(false);
+        if let Some(topology) = &mut prepared.topology {
+            self.apply_source_change(topology);
+            // The plan now owns the previous compact order. Retained groups follow their slots.
+            for &(_, to) in &prepared.retained {
+                for mix in prepared.outputs[to].iter_mut().flat_map(|output| &mut output.mixes) {
+                    let slot = topology.mix_slots[*mix];
+                    *mix = self.mix_slots.iter().position(|next| *next == slot).expect("validated retained output mix");
+                }
+            }
+        }
         std::mem::swap(&mut self.outputs, &mut prepared.outputs);
         self.set_outputs_enabled(true);
         prepared.applied = true;
@@ -427,6 +455,7 @@ impl Capture {
         if prepared.reset_aux { self.controls.reset_aux_for_add(); }
         if prepared.aux_changed { self.health.aux_peak.store(0, Ordering::Relaxed); }
         std::mem::swap(&mut self.engine, &mut prepared.engine);
+        std::mem::swap(&mut self.mix_slots, &mut prepared.mix_slots);
         std::mem::swap(&mut self.aux_enabled, &mut prepared.aux_enabled);
         std::mem::swap(&mut self.app_controls, &mut prepared.app_controls);
         std::mem::swap(&mut self.source_slots, &mut prepared.source_slots);

@@ -231,7 +231,8 @@ pub struct LiveControls {
     stop_requested: AtomicBool,
     master: AtomicU32,
     mix_gains: [AtomicU32; MAX_MIXES],
-    enabled_mixes: [bool; MAX_MIXES],
+    // Published after a worker acknowledgment, like the AUX and application lists.
+    enabled_mixes: [AtomicBool; MAX_MIXES],
     has_aux: AtomicBool,
     // Published after a worker acknowledgment. Audio processing owns its own Arc list.
     apps: Mutex<Vec<Arc<AppControls>>>,
@@ -263,7 +264,7 @@ impl LiveControls {
         Ok(Self { muted: AtomicU32::new(0), stop_requested: AtomicBool::new(false),
             master: AtomicU32::new(gain(master_db).to_bits()),
             mix_gains: mix_db.map(|db| AtomicU32::new(gain(db.unwrap_or(0.0)).to_bits())),
-            enabled_mixes, has_aux: AtomicBool::new(has_aux), apps: Mutex::new((0..app_count).map(|_| Arc::new(AppControls::default())).collect()),
+            enabled_mixes: enabled_mixes.map(AtomicBool::new), has_aux: AtomicBool::new(has_aux), apps: Mutex::new((0..app_count).map(|_| Arc::new(AppControls::default())).collect()),
             routes_enabled: AtomicU32::new(mic_routes),
             route_levels: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
             source_trims: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
@@ -312,7 +313,7 @@ impl LiveControls {
 
     /// Capture requested values with edits suspended, preserving inactive optional settings.
     pub fn snapshot_into(&self, route: &mut RouteOptions) -> Result<(), String> {
-        if self.has_aux() != route.has_aux() || self.enabled_mixes != [true, route.send.is_some(), route.broadcast.is_some()]
+        if self.has_aux() != route.has_aux() || self.enabled_mixes() != [true, route.send.is_some(), route.broadcast.is_some()]
             || self.app_count() != route.apps.len() {
             return Err("live controls do not match the Scene topology".into());
         }
@@ -364,7 +365,30 @@ impl LiveControls {
         Ok(())
     }
 
-    pub fn has_mix(&self, mix: RouteMix) -> bool { self.enabled_mixes[mix.index()] }
+    pub fn has_mix(&self, mix: RouteMix) -> bool { self.enabled_mixes[mix.index()].load(Ordering::Acquire) }
+    pub(crate) fn enabled_mixes(&self) -> [bool; MAX_MIXES] { RouteMix::ALL.map(|mix| self.has_mix(mix)) }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn publish_mixes(&self, enabled: [bool; MAX_MIXES]) {
+        for (current, next) in self.enabled_mixes.iter().zip(enabled) { current.store(next, Ordering::Release); }
+    }
+
+    /// Control thread, only while this mix is not active, so no audio reads these targets.
+    /// A mix starts with the microphone alone: AUX/apps stay disconnected until selected.
+    #[cfg(any(windows, test))]
+    pub(crate) fn reset_inactive_mix(&self, mix: RouteMix) {
+        debug_assert!(!self.has_mix(mix));
+        let index = mix.index();
+        self.muted.fetch_and(![OUTPUT, SEND, BROADCAST][index], Ordering::Relaxed);
+        self.mix_gains[index].store(1.0_f32.to_bits(), Ordering::Relaxed);
+        self.routes_enabled.fetch_or(1 << index, Ordering::Relaxed);
+        self.routes_enabled.fetch_and(!(1 << (MAX_MIXES + index)), Ordering::Relaxed);
+        for source in 0..2 { self.route_levels[source * MAX_MIXES + index].store(1.0_f32.to_bits(), Ordering::Relaxed); }
+        for app in self.app_controls() {
+            app.routes_enabled.fetch_and(!(1 << index), Ordering::Relaxed);
+            app.route_levels[index].store(1.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
     pub fn mixes(&self) -> impl Iterator<Item = RouteMix> + '_ {
         RouteMix::ALL.into_iter().filter(move |&mix| self.has_mix(mix))
     }
@@ -634,7 +658,7 @@ impl LiveControls {
         let muted = self.muted.load(Ordering::Relaxed);
         let master = f32::from_bits(self.master.load(Ordering::Relaxed));
         std::array::from_fn(|index| {
-            if self.enabled_mixes[index] && muted & (ALL | [OUTPUT, SEND, BROADCAST][index]) == 0 {
+            if self.enabled_mixes[index].load(Ordering::Acquire) && muted & (ALL | [OUTPUT, SEND, BROADCAST][index]) == 0 {
                 master * f32::from_bits(self.mix_gains[index].load(Ordering::Relaxed))
             } else { 0.0 }
         })
@@ -708,6 +732,7 @@ impl GainRamp {
 
 /// Route-order gains for one physical output stream, applied AFTER its clock queue/resampler.
 /// A shared endpoint ramps its lanes on its one clock; distinct devices have their own ramps.
+/// A mix that is still being added reads as silent until its controls are published.
 #[cfg(any(windows, test))]
 pub(crate) struct PlaybackGains {
     controls: Arc<LiveControls>,
@@ -719,8 +744,7 @@ pub(crate) struct PlaybackGains {
 impl PlaybackGains {
     pub fn new(rate: u32, mixes: &[usize], controls: Arc<LiveControls>) -> Result<Self, String> {
         if !(8_000..=192_000).contains(&rate) || !(1..=MAX_MIXES).contains(&mixes.len())
-            || mixes.iter().enumerate().any(|(index, &mix)| !controls.enabled_mixes.get(mix).copied().unwrap_or(false)
-                || mixes[..index].contains(&mix)) {
+            || mixes.iter().enumerate().any(|(index, &mix)| mix >= MAX_MIXES || mixes[..index].contains(&mix)) {
             return Err("invalid playback gain bindings".into());
         }
         let mut lanes = [0; MAX_MIXES];

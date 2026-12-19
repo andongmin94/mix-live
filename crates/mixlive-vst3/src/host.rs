@@ -3,7 +3,7 @@
 use crate::{BLOCK_FRAMES, InspectArgs, Result, StateFile, TEST_BLOCKS};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use vst3_host::{Plugin, Vst3Host, audio::{AudioBusLayout, BusAudioBuffers}, plugin::ProcessMode};
+use vst3_host::{Plugin, Vst3Host, audio::{AudioBusConfig, AudioBusLayout, BusAudioBuffers, BusDirection, MediaType}, plugin::ProcessMode};
 
 pub fn list(directories: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut host = Vst3Host::new()?;
@@ -84,6 +84,30 @@ pub fn probe(options: &InspectArgs) -> Result<Value> {
     }))
 }
 
+/// The first input carries the effect signal. Additional inputs are sidechains, which MixLive
+/// does not feed. Additional outputs would be lost audio, so they remain unsupported.
+fn validate_effect_buses(layout: &AudioBusLayout) -> Result<()> {
+    let stereo = |bus: &AudioBusConfig| bus.active && bus.channel_count == 2;
+    if !layout.inputs.first().is_some_and(stereo) { return Err("requires an active stereo main input".into()); }
+    if layout.outputs.len() != 1 || !stereo(&layout.outputs[0]) {
+        return Err("requires exactly one active stereo output; multiple outputs are not omitted".into());
+    }
+    Ok(())
+}
+
+/// Call before processing starts. Deactivates sidechain inputs and returns the layout that
+/// processing really uses. A plugin may keep a sidechain active; its input must stay silent.
+pub fn prepare_effect_buses(plugin: &mut Plugin) -> Result<AudioBusLayout> {
+    let layout = plugin.audio_bus_layout()?;
+    validate_effect_buses(&layout)?;
+    for (bus, _) in layout.inputs.iter().enumerate().skip(1).filter(|(_, bus)| bus.active) {
+        let _ = plugin.set_bus_active(MediaType::Audio, BusDirection::Input, bus as i32, false);
+    }
+    let layout = plugin.audio_bus_layout()?;
+    validate_effect_buses(&layout)?;
+    Ok(layout)
+}
+
 fn validate_layout(layout: &AudioBusLayout) -> Result<()> {
     for buses in [&layout.inputs, &layout.outputs] {
         let total = buses.iter().try_fold(0_usize, |sum, bus| sum.checked_add(bus.channel_count));
@@ -140,4 +164,28 @@ fn render(plugin: &mut Plugin, buffers: &mut BusAudioBuffers) -> Result<Value> {
         "output_input_rms_ratio": if input_rms > 0.0 { Some(output_rms / input_rms) } else { None },
         "finite": true
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidechain_inputs_are_accepted_but_main_buses_and_extra_outputs_are_not_guessed() {
+        let bus = |channel_count, active| AudioBusConfig { channel_count, active };
+        let check = |inputs: &[AudioBusConfig], outputs: &[AudioBusConfig]|
+            validate_effect_buses(&AudioBusLayout { inputs: inputs.to_vec(), outputs: outputs.to_vec() });
+        let stereo = bus(2, true);
+        for sidechain in [vec![], vec![bus(2, true)], vec![bus(2, false)], vec![bus(1, true), bus(2, false)]] {
+            let mut inputs = vec![stereo];
+            inputs.extend(sidechain);
+            assert!(check(&inputs, std::slice::from_ref(&stereo)).is_ok());
+        }
+        for main in [vec![], vec![bus(1, true)], vec![bus(2, false)], vec![bus(1, true), bus(2, true)]] {
+            assert!(check(&main, std::slice::from_ref(&stereo)).is_err());
+        }
+        for outputs in [vec![], vec![bus(1, true)], vec![bus(2, false)], vec![bus(2, true), bus(2, false)]] {
+            assert!(check(std::slice::from_ref(&stereo), &outputs).is_err());
+        }
+    }
 }

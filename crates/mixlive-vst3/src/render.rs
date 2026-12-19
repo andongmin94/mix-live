@@ -115,13 +115,7 @@ pub fn render_in_child(options: &RenderArgs) -> Result<Value> {
     let input_frames = u64::from(reader.duration());
     let total_frames = output_frames(spec, reader.duration(), options.tail_ms)?;
     let mut plugin = host::load_configured(&options.plugin_options(spec.sample_rate))?;
-    let layout = plugin.audio_bus_layout()?;
-    let stereo = |buses: &[vst3_host::audio::AudioBusConfig]| {
-        buses.len() == 1 && buses[0].active && buses[0].channel_count == 2
-    };
-    if !stereo(&layout.inputs) || !stereo(&layout.outputs) {
-        return Err("WAV rendering requires exactly one active stereo input and output bus; no buses are silently omitted".into());
-    }
+    let layout = host::prepare_effect_buses(&mut plugin)?;
     let latency = plugin.latency_samples();
     let mut buffers = BusAudioBuffers::new(&layout, BLOCK_FRAMES, f64::from(spec.sample_rate));
     // Even direct invocation of the hidden worker cannot overwrite an existing file.
