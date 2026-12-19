@@ -75,6 +75,7 @@ jobs:
         timeout-minutes: 3
         env:
           # Preserve Unicode labels when the generated script is read by Windows PowerShell 5.1.
+          MIXLIVE_UI_SETTINGS: '설정'
           MIXLIVE_UI_NEW: '새 Scene'
           MIXLIVE_UI_START: '오디오 시작'
           MIXLIVE_UI_SAVE: '새 Scene 파일로 저장'
@@ -182,6 +183,13 @@ jobs:
             throw ("MixLive did not focus and reveal the activation point: {0}; focused={1}; bounds={2}; workspace={3}; center=({4},{5})" -f
               $name, $focused, $bounds, $area, $centerX, $centerY)
           }
+          function Open-UiSettings {
+            # The app opens on the first screen; Scene editing is on the settings screen.
+            $settings = Wait-UiName $env:MIXLIVE_UI_SETTINGS -Enabled
+            ([System.Windows.Automation.InvokePattern]$settings.GetCurrentPattern(
+              [System.Windows.Automation.InvokePattern]::Pattern)).Invoke()
+            $null = Wait-UiName $env:MIXLIVE_UI_WORKSPACE
+          }
           function Read-UiValue([string]$name, [switch]$AllowDisabled) {
             $element = Wait-UiName $name -Enabled:(!$AllowDisabled)
             ([System.Windows.Automation.ValuePattern]$element.GetCurrentPattern(
@@ -208,6 +216,7 @@ jobs:
             if ($app.HasExited) { throw "MixLive exited before opening its window: $($app.ExitCode)" }
             if ($app.MainWindowHandle -eq 0) { throw 'MixLive did not open its native window' }
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            Open-UiSettings
             $new = Wait-UiName $env:MIXLIVE_UI_NEW -Enabled
             $start = Wait-UiName $env:MIXLIVE_UI_START
             if ($start.Current.IsEnabled) { throw 'Audio start must be disabled without a saved Scene' }
@@ -293,6 +302,7 @@ jobs:
             if ($app.HasExited) { throw "MixLive exited before opening the synthetic Scene: $($app.ExitCode)" }
             if ($app.MainWindowHandle -eq 0) { throw 'MixLive did not open its Scene window' }
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+            Open-UiSettings
             $null = Wait-UiName $env:MIXLIVE_UI_START -Enabled
 
             $bindings = @(
