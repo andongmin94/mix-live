@@ -3,13 +3,13 @@
 
 use std::{
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
     App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
     ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString, Styled, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, relative, rgb, size,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, div, px, relative, rgb, size,
 };
 use gpui_deck::{
     Button, Root, ScrollArea, SelectItem, SelectState, Slider, SliderEvent, SliderState, SliderThumb, StyledExt as _, Switch,
@@ -28,18 +28,24 @@ use crate::{
     output_editor::{OutputEditor, OutputEvent},
     parameter_editor::{ParameterEditor, ParameterEvent},
     pitch_editor::{PitchEditor, PitchEvent},
+    presets::{HomeValues, Preset, Presets},
     session::Session,
     vocal_editor::{VocalEditor, VocalEvent},
 };
 
-pub(crate) const BACKGROUND: u32 = 0x0b1120;
-pub(crate) const SURFACE: u32 = 0x121d30;
-pub(crate) const RAISED: u32 = 0x19273c;
-pub(crate) const BORDER: u32 = 0x2b3b52;
-pub(crate) const TEXT: u32 = 0xe8eef8;
-pub(crate) const MUTED: u32 = 0x9badc7;
-pub(crate) const ACCENT: u32 = 0x73ddc3;
-pub(crate) const DANGER: u32 = 0xff8997;
+mod home;
+use home::Home;
+
+pub(crate) const BACKGROUND: u32 = 0x000000;
+pub(crate) const SURFACE: u32 = 0x1c1c1e;
+pub(crate) const RAISED: u32 = 0x2c2c2e;
+pub(crate) const BORDER: u32 = 0x3a3a3c;
+pub(crate) const TEXT: u32 = 0xffffff;
+pub(crate) const MUTED: u32 = 0x98989f;
+pub(crate) const ACCENT: u32 = 0x0a84ff;
+pub(crate) const DANGER: u32 = 0xff453a;
+const GREEN: u32 = 0x30d158;
+const ORANGE: u32 = 0xff9f0a;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FaderTarget {
@@ -111,6 +117,7 @@ enum Operation {
     EditDevices,
     Start,
     Stop,
+    OpenPreset { scene: Option<PathBuf>, values: Option<HomeValues>, start: bool },
     StopAndSave(PathBuf),
     Editor { index: usize, open: bool },
     Parameters { index: usize },
@@ -132,6 +139,8 @@ enum Operation {
 
 pub struct MixLive {
     session: Session,
+    home: Home,
+    font: &'static str,
     busy: Option<&'static str>,
     picking: bool,
     details: bool,
@@ -161,9 +170,7 @@ pub struct MixLive {
 impl MixLive {
     fn new(scene: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut session = Session::default();
-        if let Some(path) = scene {
-            let _ = session.open(path);
-        }
+        let home = Home::load(scene, &mut session);
         let selected_name = scene_name(&session);
 
         let owner = cx.weak_entity();
@@ -171,6 +178,13 @@ impl MixLive {
             owner
                 .update(cx, |this, cx| {
                     if this.busy.is_some() {
+                        return false;
+                    }
+                    this.home.follow(&mut this.session);
+                    if let Err(error) = this.home.save(true) {
+                        // Nothing more can be shown after closing; keep the window once to say so.
+                        this.home_save_failed(error);
+                        cx.notify();
                         return false;
                     }
                     if this.session.running() {
@@ -191,8 +205,16 @@ impl MixLive {
                     .timer(Duration::from_millis(50))
                     .await;
                 let taken = cx.update(|_, cx| {
-                    owner.update(cx, |this, _| {
-                        if this.busy.is_some() || !this.session.running() {
+                    owner.update(cx, |this, cx| {
+                        if this.busy.is_some() {
+                            return None;
+                        }
+                        this.home.follow(&mut this.session);
+                        if let Err(error) = this.home.save(false) {
+                            this.home_save_failed(error);
+                            cx.notify();
+                        }
+                        if !this.session.running() {
                             return None;
                         }
                         this.busy = Some("플러그인 상태 확인 중");
@@ -213,6 +235,7 @@ impl MixLive {
                             Err(_) => this.perform(Operation::Stop, window, cx),
                             Ok(changed) => {
                                 if changed {
+                                    this.home.meter(this.session.levels.map(|levels| levels.mic_input));
                                     cx.notify();
                                 }
                             }
@@ -226,8 +249,10 @@ impl MixLive {
         })
         .detach();
 
-        Self {
+        let mut this = Self {
             session,
+            home,
+            font: if cx.text_system().all_font_names().iter().any(|name| name == "Pretendard") { "Pretendard" } else { "Malgun Gothic" },
             busy: None,
             picking: false,
             details: false,
@@ -252,7 +277,14 @@ impl MixLive {
             available_apps: None,
             scanning_plugins: false,
             workspace_scroll: ScrollHandle::new(),
-        }
+        };
+        this.install_home_slider(cx);
+        this
+    }
+
+    fn home_save_failed(&mut self, error: String) {
+        self.session.message = "첫 화면 설정을 저장하지 못했습니다.".into();
+        self.session.error = Some(error);
     }
 
     fn choose_scene(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,6 +415,8 @@ impl MixLive {
                                 this.form = None;
                                 this.form_subscription = None;
                                 this.workspace_scroll.set_offset(Default::default());
+                                this.home.follow(&mut this.session);
+                                if this.home.setting_up { this.show_home(window, cx); }
                                 None
                             }
                             Err(error) => Some(format!("새 파일로 저장하지 못했습니다: {error}")),
@@ -755,10 +789,13 @@ impl MixLive {
         if live_operation && (!self.session.running() || self.picking) {
             return;
         }
+        self.home.follow(&mut self.session);
         self.busy = Some(match &operation {
+            Operation::OpenPreset { start: true, .. } => "바꾸는 중",
+            Operation::OpenPreset { .. } => "여는 중",
             Operation::Devices | Operation::EditDevices => "장치 조회 중",
-            Operation::Start => "시작 중",
-            Operation::Stop | Operation::Close => "정지 중",
+            Operation::Start => "켜는 중",
+            Operation::Stop | Operation::Close => "끄는 중",
             Operation::StopAndSave(_) => "정지 및 저장 중",
             Operation::Editor { .. } => "VST3 원본 창 변경 중",
             Operation::Parameters { .. } => "VST3 파라미터 조회 중",
@@ -903,6 +940,16 @@ impl MixLive {
                     let _ = session.set_output_bindings(bindings.clone());
                     None
                 }
+                Operation::OpenPreset { scene, values, start } => {
+                    let _ = session.stop();
+                    match scene {
+                        Some(path) => {
+                            if session.open_with(path.clone(), *values).is_ok() && *start { let _ = session.start(); }
+                        }
+                        None => session.clear(),
+                    }
+                    None
+                }
                 Operation::StopAndSave(path) => {
                     let _ = session.stop_and_save(path.clone());
                     None
@@ -1030,6 +1077,9 @@ impl MixLive {
                         || bound_mixes(&this.session.output_bindings()) != previous_mixes {
                         this.install_faders(cx);
                     }
+                    if !this.session.running() { this.home.meter(None); }
+                    this.home.follow(&mut this.session);
+                    if matches!(operation, Operation::OpenPreset { .. } | Operation::StopAndSave(_)) { this.install_home_slider(cx); }
                     cx.notify();
                 });
                 if matches!(operation, Operation::Close) {
@@ -1115,56 +1165,13 @@ impl MixLive {
             .find(|fader| fader.target == target)
             .expect("live fader installed")
             .state;
-        let percentage = state.read(cx).percentage(0);
         div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap_4()
             .child(
-                Slider::new(id, state)
-                    .accessibility_label(label.to_owned())
-                    .relative()
-                    .flex_1()
-                    .h(px(28.))
-                    .rounded(px(5.))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(relative(0.5))
-                            .mt(px(-2.))
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(rgb(BORDER)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(relative(0.5))
-                            .mt(px(-2.))
-                            .h(px(4.))
-                            .w(relative(percentage))
-                            .rounded_full()
-                            .bg(rgb(ACCENT)),
-                    )
-                    .child(
-                        SliderThumb::new(state, 0)
-                            .accessibility_label(label.to_owned())
-                            .absolute()
-                            .left(relative(percentage))
-                            .top(relative(0.5))
-                            .ml(px(-6.))
-                            .mt(px(-6.))
-                            .size(px(12.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(TEXT))
-                            .focus_visible(|style| style.bg(rgb(ACCENT)))
-                            .bg(rgb(TEXT)),
-                    ),
+                slider(id, label, state, cx)
             )
             .child(
                 div()
@@ -1180,7 +1187,7 @@ impl MixLive {
         let running = self.session.running();
         let (status, color) = match self.busy {
             Some(status) => (status, MUTED),
-            None if running => ("오디오 실행 중", ACCENT),
+            None if running => ("오디오 실행 중", GREEN),
             None if self.form.is_some() => ("Scene 설정", MUTED),
             None if self.session.error.is_some() => ("확인 필요", DANGER),
             None if self.session.scene().is_some() => ("시작 준비", MUTED),
@@ -1209,7 +1216,7 @@ impl MixLive {
                             .justify_center()
                             .rounded(px(11.))
                             .bg(rgb(ACCENT))
-                            .text_color(rgb(BACKGROUND))
+                            .text_color(rgb(TEXT))
                             .text_xl()
                             .font_bold()
                             .child("M"),
@@ -1254,6 +1261,11 @@ impl MixLive {
                             .child("전체 음소거")
                             .child(self.mute("mute-all", "전체 출력 음소거", MuteTarget::All, cx))
                     }))
+                    .child(
+                        button("show-home", "첫 화면", false)
+                            .disabled(self.busy.is_some() || self.picking || self.form.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| this.show_home(window, cx))),
+                    )
                     .child(
                         button("new-scene", "새 Scene", false)
                             .disabled(
@@ -2011,8 +2023,33 @@ impl MixLive {
     }
 }
 
+/// Draws the caption in the app's own color. The system still owns moving, snapping and closing.
+fn title_bar(window: &Window) -> Div {
+    let control = |id: &'static str, icon: &'static str, area: WindowControlArea, hover: u32| {
+        div().id(id).w(px(46.)).h_full().flex().items_center().justify_center()
+            .font_family(home::ICON_FONT).text_size(px(10.)).text_color(rgb(MUTED))
+            .window_control_area(area)
+            .hover(|style| style.bg(rgb(hover)).text_color(rgb(TEXT)))
+            .child(icon)
+    };
+    div().flex().flex_shrink_0().h(px(32.)).w_full().bg(rgb(BACKGROUND))
+        .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+        .child(control("window-min", "\u{e921}", WindowControlArea::Min, RAISED))
+        .child(control("window-max", if window.is_maximized() { "\u{e923}" } else { "\u{e922}" }, WindowControlArea::Max, RAISED))
+        .child(control("window-close", "\u{e8bb}", WindowControlArea::Close, 0xc42b1c))
+}
+
 impl Render for MixLive {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let screen = if self.home.settings { self.settings_screen(window, cx) } else { self.home_screen(cx) };
+        div().size_full().flex().flex_col().bg(rgb(BACKGROUND))
+            .child(title_bar(window))
+            .child(div().flex_1().min_h_0().child(screen))
+    }
+}
+
+impl MixLive {
+    fn settings_screen(&self, window: &Window, cx: &Context<Self>) -> Div {
         let mut body = ScrollArea::new("workspace", &self.workspace_scroll)
             .accessibility_label("Scene 작업 영역")
             .flex_1()
@@ -2079,11 +2116,11 @@ impl Render for MixLive {
             }
         }
         div().size_full().flex().flex_col().bg(rgb(BACKGROUND)).text_color(rgb(TEXT))
-            .font_family("Malgun Gothic").text_sm()
+            .font_family(self.font).text_sm()
             .child(self.header(cx))
             .child(body)
             .child(div().flex_shrink_0().px_7().py_3().border_t_1().border_color(rgb(BORDER)).text_xs().text_color(rgb(MUTED))
-                .child("일반 정지는 변경값을 버립니다. 정지 후 새 Scene 저장을 선택하면 현재 마이크·AUX·앱 소스·출력·믹서·보컬 설정과 VST3 상태를 보존합니다."))
+                .child("여기서 연 Scene은 첫 화면에서 고른 버튼(노래·말하기)에 연결됩니다. 첫 화면의 세 값은 저절로 저장되고, 나머지 변경은 일반 정지 시 버려집니다. 정지 후 새 Scene 저장을 선택하면 현재 마이크·AUX·앱 소스·출력·믹서·보컬 설정과 VST3 상태를 보존합니다."))
     }
 }
 
@@ -2091,11 +2128,11 @@ impl Render for MixLive {
 fn peak_display(peak: Option<f32>) -> (f32, String, u32) {
     match peak {
         None => (0.0, "측정 대기".into(), MUTED),
-        Some(0.0) => (0.0, "−∞ dBFS".into(), ACCENT),
+        Some(0.0) => (0.0, "−∞ dBFS".into(), GREEN),
         Some(peak) => {
             let db = 20.0 * peak.log10();
             let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-            (fill, format!("{db:.1} dBFS"), if db >= 0.0 { DANGER } else if db >= -6.0 { 0xf2c879 } else { ACCENT })
+            (fill, format!("{db:.1} dBFS"), if db >= 0.0 { DANGER } else if db >= -6.0 { ORANGE } else { GREEN })
         }
     }
 }
@@ -2106,7 +2143,7 @@ fn peak_meter(label: &'static str, peak: Option<f32>) -> Div {
         .child(div().flex().items_center().justify_between().gap_2()
             .child(div().text_xs().text_color(rgb(MUTED)).child(label))
             .child(div().text_xs().text_color(rgb(color)).child(value)))
-        .child(div().h(px(7.)).w_full().rounded_full().bg(rgb(BACKGROUND)).overflow_hidden()
+        .child(div().h(px(6.)).w_full().rounded_full().bg(rgb(BORDER)).overflow_hidden()
             .child(div().h_full().w(relative(fill)).rounded_full().bg(rgb(color))))
 }
 
@@ -2152,9 +2189,9 @@ pub(crate) fn panel() -> Div {
         .flex()
         .flex_col()
         .p_5()
-        .rounded(px(14.))
+        .rounded(px(16.))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(SURFACE))
         .bg(rgb(SURFACE))
 }
 
@@ -2207,16 +2244,63 @@ pub(crate) fn button(id: impl Into<ElementId>, label: &'static str, primary: boo
         .child(label)
         .h(px(38.))
         .px_4()
-        .rounded(px(8.))
+        .rounded(px(10.))
         .border_1()
-        .border_color(rgb(if primary { ACCENT } else { BORDER }))
-        .bg(rgb(if primary { ACCENT } else { SURFACE }))
-        .text_color(rgb(if primary { BACKGROUND } else { TEXT }))
+        .border_color(rgb(if primary { ACCENT } else { RAISED }))
+        .bg(rgb(if primary { ACCENT } else { RAISED }))
+        .text_color(rgb(TEXT))
         .text_sm()
         .font_semibold()
         .hover(|style| style.opacity(0.85))
         .focus_visible(|style| style.border_color(rgb(TEXT)))
         .styles(|styles| styles.disabled(|style| style.opacity(0.4)))
+}
+
+fn slider(id: impl Into<ElementId>, label: &str, state: &Entity<SliderState>, cx: &App) -> Slider {
+    let percentage = state.read(cx).percentage(0);
+    Slider::new(id, state)
+        .accessibility_label(label.to_owned())
+        .relative()
+        .flex_1()
+        .h(px(28.))
+        .rounded(px(5.))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(relative(0.5))
+                .mt(px(-2.))
+                .h(px(4.))
+                .rounded_full()
+                .bg(rgb(BORDER)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(relative(0.5))
+                .mt(px(-2.))
+                .h(px(4.))
+                .w(relative(percentage))
+                .rounded_full()
+                .bg(rgb(ACCENT)),
+        )
+        .child(
+            SliderThumb::new(state, 0)
+                .accessibility_label(label.to_owned())
+                .absolute()
+                .left(relative(percentage))
+                .top(relative(0.5))
+                .ml(px(-10.))
+                .mt(px(-10.))
+                .size(px(20.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(TEXT))
+                .focus_visible(|style| style.border_color(rgb(ACCENT)))
+                .bg(rgb(TEXT)),
+        )
 }
 
 fn toggle(
@@ -2229,25 +2313,25 @@ fn toggle(
         .accessibility_label(label)
         .checked(checked)
         .relative()
-        .w(px(38.))
-        .h(px(22.))
+        .w(px(46.))
+        .h(px(28.))
         .rounded_full()
-        .bg(rgb(if checked {
-            if mute { DANGER } else { ACCENT }
-        } else {
-            BORDER
+        .bg(rgb(match (checked, mute) {
+            (true, true) => DANGER,
+            (true, false) => GREEN,
+            (false, _) => BORDER,
         }))
-        .border_1()
-        .border_color(rgb(if checked { TEXT } else { MUTED }))
-        .focus_visible(|style| style.border_color(rgb(TEXT)))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .focus_visible(|style| style.border_color(rgb(ACCENT)))
         .child(
             div()
                 .absolute()
-                .top(px(3.))
-                .left(px(if checked { 19. } else { 3. }))
-                .size(px(14.))
+                .top(px(1.))
+                .left(px(if checked { 19. } else { 1. }))
+                .size(px(22.))
                 .rounded_full()
-                .bg(rgb(if checked { BACKGROUND } else { TEXT })),
+                .bg(rgb(TEXT)),
         )
 }
 
@@ -2264,11 +2348,11 @@ pub fn run(scene: Option<PathBuf>) {
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("MixLive".into()),
-                    appears_transparent: false,
+                    appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_bounds: Some(WindowBounds::centered(size(px(1120.), px(840.)), cx)),
-                window_min_size: Some(size(px(980.), px(660.))),
+                window_bounds: Some(WindowBounds::centered(home::home_size(), cx)),
+                window_min_size: Some(size(px(400.), px(560.))),
                 app_id: Some("MixLive".into()),
                 ..Default::default()
             },

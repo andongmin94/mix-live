@@ -3160,6 +3160,8 @@ dependencies = [
  "mixlive-audio-windows",
  "mixlive-effects",
  "mixlive-vst3",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

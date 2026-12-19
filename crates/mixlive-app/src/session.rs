@@ -3,12 +3,14 @@
 
 use mixlive_audio_windows::{
     config::{AppSource, AuxSource, MicSource, OutputBinding, PitchConfig},
-    control::{LiveCommand, LiveControls},
+    control::{GainTarget, LiveCommand, LiveControls, RouteMix, RouteSource},
     plugin::{ChainEdit, EffectSpec, LiveParameter, PluginArgs},
     scene::AudioScene,
     windows::{Active, LevelReadings, Prepared},
 };
 use mixlive_effects::VocalSettings;
+
+use crate::presets::HomeValues;
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -120,6 +122,37 @@ impl Session {
         } else {
             self.scene().map_or_else(Vec::new, |scene| scene.route.output_bindings())
         }
+    }
+
+    pub fn output_name(&self, mix: RouteMix) -> Option<String> {
+        self.active.as_ref().and_then(|active| active.output_name(mix))
+    }
+
+    /// What is heard now, or what the next start uses.
+    pub fn home_values(&self) -> Option<HomeValues> {
+        let mut values = HomeValues::from_route(&self.scene()?.route);
+        if let Some(controls) = self.controls() {
+            if let Ok((send, _)) = controls.route_state(RouteSource::Mic, RouteMix::Send) { values.send = send; }
+            if let Ok((listen, _)) = controls.route_state(RouteSource::Mic, RouteMix::Output) { values.listen = listen; }
+            if let Ok(db) = controls.gain_db(GainTarget::Monitor) { values.listen_db = db.clamp(-96.0, 0.0); }
+        }
+        Some(values)
+    }
+
+    /// Change only this selection's startup values. The Scene file stays as saved.
+    pub fn set_start_values(&mut self, values: HomeValues) {
+        if let Some((_, scene)) = &mut self.loaded { values.apply_to(&mut scene.route); }
+    }
+
+    pub fn open_with(&mut self, path: PathBuf, values: Option<HomeValues>) -> Result<(), String> {
+        self.open(path)?;
+        if let Some(values) = values { self.set_start_values(values); }
+        Ok(())
+    }
+
+    /// A preset without a Scene must not keep the other preset's settings selected.
+    pub fn clear(&mut self) {
+        if !self.running() { *self = Self::default(); }
     }
 
     pub fn controls(&self) -> Option<&LiveControls> {

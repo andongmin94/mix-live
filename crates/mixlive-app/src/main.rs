@@ -17,6 +17,8 @@ mod output_editor;
 mod parameter_editor;
 #[cfg(windows)]
 mod pitch_editor;
+#[cfg(any(windows, test))]
+mod presets;
 #[cfg(windows)]
 mod session;
 #[cfg(any(windows, test))]

@@ -585,6 +585,12 @@ impl Active {
 
     pub fn microphone(&self) -> &MicSource { &self.microphone }
 
+    /// The system's name for the endpoint that now carries this mix.
+    pub fn output_name(&self, mix: RouteMix) -> Option<String> {
+        self.outputs.iter().find(|output| output.endpoint.routes.iter().any(|&(lane, _)| lane == mix.index()))
+            .map(|output| output.endpoint.device.to_string())
+    }
+
     /// Replace the microphone endpoint or channel while every other source keeps running.
     /// The processing clock stays, so the new endpoint must use the running sample rate.
     pub fn set_microphone(&mut self, next: MicSource) -> Result<()> {
